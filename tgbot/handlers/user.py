@@ -1,17 +1,20 @@
-from html import escape
+import logging
 from contextlib import suppress
+from html import escape
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
+from tgbot.db.crud_intro import IntroCrud
 from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
 from tgbot.handlers.handlers_texts import ACCES_HANDLER, START_TEXT
 from tgbot.keyboards.inline import (
     access_kb,
+    course_intro_keyboard,
     first_start_keyboard,
     resume_course_keyboard,
 )
@@ -80,7 +83,51 @@ async def access_ok(callback_query: CallbackQuery, bot: Bot):
         )
         return
 
-    await callback_query.message.answer(
+    async with AsyncSessionLocal() as session:
+        video = await IntroCrud(session).get_video()
+
+    if video:
+        try:
+            await callback_query.message.answer_video(
+                video=video,
+                reply_markup=course_intro_keyboard(),
+            )
+        except Exception:
+            logging.exception(
+                "Could not send course intro video to user %s",
+                callback_query.from_user.id,
+            )
+            await callback_query.message.answer(
+                "Добро пожаловать!",
+                reply_markup=course_intro_keyboard(),
+            )
+    else:
+        await callback_query.message.answer(
+            "Добро пожаловать!",
+            reply_markup=course_intro_keyboard(),
+        )
+
+
+@user_router.callback_query(F.data == "course_details")
+async def course_details(callback: CallbackQuery, bot: Bot):
+    await callback.answer()
+
+    async with AsyncSessionLocal() as session:
+        paid = await UserCrud(session).has_successful_payment(
+            callback.from_user.id
+        )
+
+    if paid:
+        await _safe_course_call(
+            bot,
+            callback.from_user.id,
+            resume_course,
+            bot,
+            callback.from_user.id,
+        )
+        return
+
+    await callback.message.answer(
         START_TEXT,
         reply_markup=first_start_keyboard(),
         parse_mode="HTML",

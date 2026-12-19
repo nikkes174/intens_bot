@@ -10,3 +10,7 @@ class Toy(StatesGroup):
 
 class AdminLessonStates(StatesGroup):
     waiting_materials = State()
+
+
+class AdminIntroStates(StatesGroup):
+    waiting_video = State()

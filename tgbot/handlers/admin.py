@@ -13,15 +13,19 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+from tgbot.db.crud_intro import IntroCrud
 from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.db import AsyncSessionLocal
 from tgbot.filters.admin import AdminFilter
 from tgbot.keyboards.inline import (
+    admin_intro_cancel_keyboard,
+    admin_intro_keyboard,
     admin_lesson_keyboard,
     admin_lessons_keyboard,
     admin_upload_keyboard,
+    course_intro_keyboard,
 )
-from tgbot.misc.states import AdminLessonStates
+from tgbot.misc.states import AdminIntroStates, AdminLessonStates
 from tgbot.services.lesson_materials import extract_material, send_material
 
 
@@ -44,6 +48,20 @@ async def show_admin_lessons(message: Message):
     await message.answer(
         "⚙️ <b>Управление курсом</b>\n\nВыберите урок для настройки.",
         reply_markup=admin_lessons_keyboard(lessons),
+    )
+
+
+async def show_admin_intro(message: Message):
+    async with AsyncSessionLocal() as session:
+        video = await IntroCrud(session).get_video()
+
+    status = "Загружено" if video else "Не загружено"
+
+    await message.answer(
+        f"🎬 <b>Стартовое видео</b>\n\n"
+        f"Статус: {status}",
+        reply_markup=admin_intro_keyboard(),
+        parse_mode="HTML",
     )
 
 
@@ -110,6 +128,16 @@ async def admin_start(message: Message, state: FSMContext):
 
 @admin_router.message(Command("cancel"))
 async def cancel_upload_command(message: Message, state: FSMContext):
+    if await state.get_state() == AdminIntroStates.waiting_video.state:
+        async with upload_locks[message.from_user.id]:
+            if await state.get_state() != AdminIntroStates.waiting_video.state:
+                await message.answer("Сейчас нет активной загрузки.")
+                return
+            await state.clear()
+        await message.answer("Загрузка отменена.")
+        await show_admin_intro(message)
+        return
+
     if await state.get_state() == AdminLessonStates.waiting_materials.state:
         async with upload_locks[message.from_user.id]:
             await state.clear()
@@ -125,6 +153,112 @@ async def admin_lessons(callback: CallbackQuery, state: FSMContext):
     async with upload_locks[callback.from_user.id]:
         await state.clear()
     await show_admin_lessons(callback.message)
+
+
+@admin_router.callback_query(F.data == "admin_intro")
+async def admin_intro(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+
+    async with upload_locks[callback.from_user.id]:
+        await state.clear()
+
+    await show_admin_intro(callback.message)
+
+
+@admin_router.callback_query(F.data == "admin_intro_upload")
+async def admin_intro_upload(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+
+    async with upload_locks[callback.from_user.id]:
+        await state.clear()
+        await state.set_state(AdminIntroStates.waiting_video)
+
+    await callback.message.answer(
+        "Отправьте стартовое видео курса обычным видеофайлом.",
+        reply_markup=admin_intro_cancel_keyboard(),
+    )
+
+
+@admin_router.message(
+    AdminIntroStates.waiting_video,
+    F.video,
+)
+async def save_intro_video(message: Message, state: FSMContext):
+    saved = False
+    async with upload_locks[message.from_user.id]:
+        if await state.get_state() != AdminIntroStates.waiting_video.state:
+            return
+
+        try:
+            async with AsyncSessionLocal() as session:
+                await IntroCrud(session).save_video(
+                    message.video.file_id
+                )
+        except Exception:
+            logging.exception(
+                "Could not save course intro video for admin %s",
+                message.from_user.id,
+            )
+        else:
+            await state.clear()
+            saved = True
+
+    if not saved:
+        await message.answer(
+            "Не удалось сохранить стартовое видео. "
+            "Предыдущее видео оставлено без изменений.",
+            reply_markup=admin_intro_cancel_keyboard(),
+        )
+        return
+
+    await message.answer("✅ Стартовое видео сохранено.")
+    await show_admin_intro(message)
+
+
+@admin_router.message(
+    AdminIntroStates.waiting_video,
+    _is_not_service_command,
+)
+async def invalid_intro_video(message: Message):
+    await message.answer(
+        "Пожалуйста, отправьте обычное видео.",
+        reply_markup=admin_intro_cancel_keyboard(),
+    )
+
+
+@admin_router.callback_query(F.data == "admin_intro_preview")
+async def admin_intro_preview(callback: CallbackQuery):
+    await callback.answer()
+
+    async with AsyncSessionLocal() as session:
+        video = await IntroCrud(session).get_video()
+
+    if not video:
+        await callback.message.answer(
+            "Стартовое видео ещё не загружено."
+        )
+        return
+
+    await callback.message.answer_video(
+        video=video,
+        reply_markup=course_intro_keyboard(),
+    )
+
+
+@admin_router.callback_query(F.data == "admin_intro_cancel")
+async def admin_intro_cancel(callback: CallbackQuery, state: FSMContext):
+    async with upload_locks[callback.from_user.id]:
+        if await state.get_state() != AdminIntroStates.waiting_video.state:
+            await callback.answer(
+                "Загрузка уже завершена.",
+                show_alert=True,
+            )
+            return
+
+        await state.clear()
+
+    await callback.answer()
+    await show_admin_intro(callback.message)
 
 
 @admin_router.callback_query(F.data.startswith("admin_lesson:"))

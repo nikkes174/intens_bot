@@ -26,16 +26,27 @@ except ModuleNotFoundError:
 
 from tgbot.config import Config, Miscellaneous, TgBot
 from bot import on_startup
+from tgbot.db.crud_intro import IntroCrud
 from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.db import AsyncSessionLocal, init_db
 from tgbot.db.models import (
     CoursePaymentModel,
+    CourseIntroModel,
     LegacyPaymentReviewModel,
     LessonDeliveryModel,
     LessonModel,
     UserModel,
 )
 from tgbot.filters.admin import AdminFilter
+from tgbot.handlers.user import access_ok, course_details, pay_one_month
+from tgbot.keyboards.inline import (
+    admin_intro_cancel_keyboard,
+    admin_intro_keyboard,
+    admin_lessons_keyboard,
+    course_intro_keyboard,
+    first_start_keyboard,
+)
+from tgbot.misc.states import AdminIntroStates
 from tgbot.services.lesson_materials import extract_material
 from tgbot.handlers.admin import (
     ALBUM_QUIET_SECONDS,
@@ -43,7 +54,13 @@ from tgbot.handlers.admin import (
     _is_not_service_command,
     _matches_upload_session,
     _save_upload_after_album_settles,
+    admin_intro,
+    admin_intro_cancel,
+    admin_intro_preview,
+    admin_intro_upload,
+    cancel_upload_command,
     ordered_upload_materials,
+    save_intro_video,
     save_lesson,
     upload_material,
     upload_save_tasks,
@@ -53,6 +70,7 @@ from tgbot.handlers.admin import (
 async def clear_database():
     await init_db()
     async with AsyncSessionLocal() as session:
+        await session.execute(CourseIntroModel.__table__.delete())
         await session.execute(CoursePaymentModel.__table__.delete())
         await session.execute(LegacyPaymentReviewModel.__table__.delete())
         await session.execute(LessonDeliveryModel.__table__.delete())
@@ -94,6 +112,409 @@ class LessonAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config.admin_ids, [123, 987])
         self.assertEqual(env.asserted_admin_name, "ADM_ADS")
         self.assertEqual(env.default, [])
+
+    async def test_intro_video_can_be_saved_replaced_and_read_from_new_session(self):
+        async with AsyncSessionLocal() as session:
+            await IntroCrud(session).save_video("intro-first")
+
+        async with AsyncSessionLocal() as session:
+            self.assertEqual(
+                await IntroCrud(session).get_video(),
+                "intro-first",
+            )
+            await IntroCrud(session).save_video("intro-replacement")
+
+        async with AsyncSessionLocal() as session:
+            self.assertEqual(
+                await IntroCrud(session).get_video(),
+                "intro-replacement",
+            )
+
+        self.assertEqual(CourseIntroModel.__tablename__, "course_intro")
+
+    async def test_admin_can_upload_and_replace_intro_video(self):
+        class FakeState:
+            current_state = None
+
+            async def clear(self):
+                self.current_state = None
+
+            async def set_state(self, state):
+                self.current_state = getattr(state, "state", state)
+
+            async def get_state(self):
+                return self.current_state
+
+        state = FakeState()
+        callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=800),
+            message=SimpleNamespace(answer=AsyncMock()),
+        )
+        await admin_intro_upload(callback, state)
+        self.assertEqual(
+            await state.get_state(),
+            AdminIntroStates.waiting_video.state,
+        )
+        callback.message.answer.assert_awaited_once()
+        self.assertEqual(
+            callback.message.answer.await_args.kwargs["reply_markup"]
+            .inline_keyboard[0][0]
+            .callback_data,
+            "admin_intro_cancel",
+        )
+
+        first_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=800),
+            video=SimpleNamespace(file_id="intro-first"),
+            answer=AsyncMock(),
+        )
+        await save_intro_video(first_message, state)
+        self.assertIsNone(await state.get_state())
+        self.assertIn(
+            "Стартовое видео сохранено",
+            first_message.answer.await_args_list[0].args[0],
+        )
+        self.assertIn(
+            "Статус: Загружено",
+            first_message.answer.await_args_list[1].args[0],
+        )
+
+        await state.set_state(AdminIntroStates.waiting_video)
+        replacement_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=800),
+            video=SimpleNamespace(file_id="intro-replacement"),
+            answer=AsyncMock(),
+        )
+        await save_intro_video(replacement_message, state)
+
+        async with AsyncSessionLocal() as session:
+            self.assertEqual(
+                await IntroCrud(session).get_video(),
+                "intro-replacement",
+            )
+
+    async def test_failed_intro_save_keeps_previous_video_and_upload_state(self):
+        async with AsyncSessionLocal() as session:
+            await IntroCrud(session).save_video("intro-existing")
+
+        class FakeState:
+            async def get_state(self):
+                return AdminIntroStates.waiting_video.state
+
+            async def clear(self):
+                raise AssertionError("State must remain active after save failure")
+
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=801),
+            video=SimpleNamespace(file_id="intro-new"),
+            answer=AsyncMock(),
+        )
+        with patch(
+            "tgbot.handlers.admin.IntroCrud.save_video",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("database write failed"),
+        ), self.assertLogs(level="ERROR"):
+            await save_intro_video(message, FakeState())
+
+        message.answer.assert_awaited_once()
+        self.assertIn(
+            "Предыдущее видео оставлено без изменений",
+            message.answer.await_args.args[0],
+        )
+        async with AsyncSessionLocal() as session:
+            self.assertEqual(
+                await IntroCrud(session).get_video(),
+                "intro-existing",
+            )
+
+    async def test_admin_can_cancel_intro_upload_without_removing_saved_video(self):
+        async with AsyncSessionLocal() as session:
+            await IntroCrud(session).save_video("intro-existing")
+
+        class FakeState:
+            current_state = AdminIntroStates.waiting_video.state
+
+            async def get_state(self):
+                return self.current_state
+
+            async def clear(self):
+                self.current_state = None
+
+        state = FakeState()
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=802),
+            answer=AsyncMock(),
+        )
+        await cancel_upload_command(message, state)
+        self.assertIsNone(await state.get_state())
+        self.assertEqual(message.answer.await_count, 2)
+        self.assertIn("Загрузка отменена", message.answer.await_args_list[0].args[0])
+
+        state.current_state = AdminIntroStates.waiting_video.state
+        callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=802),
+            message=message,
+        )
+        await admin_intro_cancel(callback, state)
+        self.assertIsNone(await state.get_state())
+        callback.answer.assert_awaited_once_with()
+        self.assertEqual(message.answer.await_count, 3)
+
+        async with AsyncSessionLocal() as session:
+            self.assertEqual(
+                await IntroCrud(session).get_video(),
+                "intro-existing",
+            )
+
+    async def test_admin_can_preview_saved_intro_video(self):
+        async with AsyncSessionLocal() as session:
+            await IntroCrud(session).save_video("intro-preview")
+
+        callback = SimpleNamespace(
+            answer=AsyncMock(),
+            message=SimpleNamespace(answer=AsyncMock(), answer_video=AsyncMock()),
+        )
+        await admin_intro_preview(callback)
+        callback.answer.assert_awaited_once_with()
+        callback.message.answer_video.assert_awaited_once()
+        self.assertEqual(
+            callback.message.answer_video.await_args.kwargs["video"],
+            "intro-preview",
+        )
+        self.assertEqual(
+            callback.message.answer_video.await_args.kwargs["reply_markup"]
+            .inline_keyboard[0][0]
+            .callback_data,
+            "course_details",
+        )
+
+    async def test_admin_intro_menu_shows_status_and_management_buttons(self):
+        class FakeState:
+            cleared = False
+
+            async def clear(self):
+                self.cleared = True
+
+        state = FakeState()
+        callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=808),
+            message=SimpleNamespace(answer=AsyncMock()),
+        )
+        await admin_intro(callback, state)
+
+        callback.answer.assert_awaited_once_with()
+        self.assertTrue(state.cleared)
+        self.assertIn(
+            "Статус: Не загружено",
+            callback.message.answer.await_args.args[0],
+        )
+        self.assertEqual(
+            callback.message.answer.await_args.kwargs["reply_markup"]
+            .inline_keyboard[0][0]
+            .callback_data,
+            "admin_intro_upload",
+        )
+
+    async def test_intro_and_payment_keyboards_keep_expected_buttons_and_rows(self):
+        payment_button = first_start_keyboard().inline_keyboard[0][0]
+        self.assertEqual(payment_button.text, "Оплатить")
+        self.assertEqual(
+            payment_button.callback_data,
+            "paying_for_subscriptions",
+        )
+
+        intro_button = course_intro_keyboard().inline_keyboard[0][0]
+        self.assertEqual(intro_button.text, "Подробнее о курсе")
+        self.assertEqual(intro_button.callback_data, "course_details")
+
+        lesson_rows = admin_lessons_keyboard([]).inline_keyboard
+        self.assertEqual([len(row) for row in lesson_rows], [1, 2, 2, 2])
+        self.assertEqual(lesson_rows[0][0].callback_data, "admin_intro")
+        intro_buttons = [
+            button
+            for row in admin_intro_keyboard().inline_keyboard
+            for button in row
+        ]
+        self.assertEqual(
+            [button.callback_data for button in intro_buttons],
+            [
+                "admin_intro_upload",
+                "admin_intro_preview",
+                "admin_lessons",
+            ],
+        )
+        cancel_button = admin_intro_cancel_keyboard().inline_keyboard[0][0]
+        self.assertEqual(cancel_button.callback_data, "admin_intro_cancel")
+
+    async def test_access_confirmation_sends_intro_then_details_offer(self):
+        from tgbot.handlers.handlers_texts import START_TEXT
+
+        async with AsyncSessionLocal() as session:
+            await IntroCrud(session).save_video("intro-user")
+
+        bot = AsyncMock()
+        access_callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=803),
+            message=SimpleNamespace(
+                answer=AsyncMock(),
+                answer_video=AsyncMock(),
+            ),
+        )
+        await access_ok(access_callback, bot)
+        access_callback.answer.assert_awaited_once_with()
+        access_callback.message.answer_video.assert_awaited_once()
+        access_callback.message.answer.assert_not_awaited()
+        video_call = access_callback.message.answer_video.await_args
+        self.assertEqual(video_call.kwargs["video"], "intro-user")
+        self.assertEqual(
+            video_call.kwargs["reply_markup"].inline_keyboard[0][0].text,
+            "Подробнее о курсе",
+        )
+
+        details_callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=803),
+            message=SimpleNamespace(answer=AsyncMock()),
+        )
+        await course_details(details_callback, bot)
+        details_callback.message.answer.assert_awaited_once_with(
+            START_TEXT,
+            reply_markup=first_start_keyboard(),
+            parse_mode="HTML",
+        )
+        details_keyboard = (
+            details_callback.message.answer.await_args.kwargs["reply_markup"]
+        )
+        self.assertEqual(
+            details_keyboard.inline_keyboard[0][0].text,
+            "Оплатить",
+        )
+        self.assertEqual(
+            details_keyboard.inline_keyboard[0][0].callback_data,
+            "paying_for_subscriptions",
+        )
+
+    async def test_missing_or_failed_intro_video_falls_back_to_welcome(self):
+        bot = AsyncMock()
+        missing_callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=804),
+            message=SimpleNamespace(
+                answer=AsyncMock(),
+                answer_video=AsyncMock(),
+            ),
+        )
+        await access_ok(missing_callback, bot)
+        missing_callback.message.answer.assert_awaited_once()
+        self.assertEqual(
+            missing_callback.message.answer.await_args.args[0],
+            "Добро пожаловать!",
+        )
+        self.assertEqual(
+            missing_callback.message.answer.await_args.kwargs["reply_markup"]
+            .inline_keyboard[0][0]
+            .callback_data,
+            "course_details",
+        )
+
+        async with AsyncSessionLocal() as session:
+            await IntroCrud(session).save_video("intro-invalid")
+
+        failed_callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=805),
+            message=SimpleNamespace(
+                answer=AsyncMock(),
+                answer_video=AsyncMock(
+                    side_effect=RuntimeError("telegram media unavailable")
+                ),
+            ),
+        )
+        with self.assertLogs(level="ERROR"):
+            await access_ok(failed_callback, bot)
+        failed_callback.message.answer.assert_awaited_once()
+        self.assertEqual(
+            failed_callback.message.answer.await_args.args[0],
+            "Добро пожаловать!",
+        )
+        async with AsyncSessionLocal() as session:
+            self.assertEqual(
+                await IntroCrud(session).get_video(),
+                "intro-invalid",
+            )
+
+    async def test_paid_user_keeps_course_resume_path_after_intro_flow(self):
+        async with AsyncSessionLocal() as session:
+            session.add(
+                UserModel(
+                    user_id=806,
+                    payment_id="paid-806",
+                    payment_ok=True,
+                )
+            )
+            await session.commit()
+
+        bot = AsyncMock()
+        access_callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=806),
+            message=SimpleNamespace(
+                answer=AsyncMock(),
+                answer_video=AsyncMock(),
+            ),
+        )
+        details_callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=806),
+            message=SimpleNamespace(answer=AsyncMock()),
+        )
+        with patch(
+            "tgbot.handlers.user.resume_course",
+            new_callable=AsyncMock,
+        ) as resume:
+            await access_ok(access_callback, bot)
+            await course_details(details_callback, bot)
+
+        self.assertEqual(resume.await_count, 2)
+        access_callback.message.answer_video.assert_not_awaited()
+        details_callback.message.answer.assert_not_awaited()
+
+    async def test_payment_button_starts_existing_payment_callback(self):
+        callback = SimpleNamespace(
+            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=807, username="student"),
+            message=SimpleNamespace(answer=AsyncMock()),
+        )
+        bot = AsyncMock()
+        with patch(
+            "tgbot.handlers.user.LessonCrud.course_ready",
+            new_callable=AsyncMock,
+            return_value=True,
+        ), patch(
+            "tgbot.handlers.user.payment_service.create_payment",
+            new_callable=AsyncMock,
+            return_value=("payment-807", "https://pay.example/807"),
+        ) as create_payment, patch(
+            "tgbot.handlers.user.payment_service.start_payment_monitor"
+        ) as start_monitor:
+            await pay_one_month(callback, bot)
+
+        callback.answer.assert_awaited_once_with()
+        create_payment.assert_awaited_once_with(
+            807,
+            "student",
+            bot=bot,
+        )
+        start_monitor.assert_called_once_with("payment-807", 807, bot)
+        bot.send_message.assert_awaited_once()
+        self.assertIn(
+            "https://pay.example/807",
+            bot.send_message.await_args.args[1],
+        )
 
     async def test_all_six_lessons_publish_in_order_and_replacement_is_atomic(self):
         async with AsyncSessionLocal() as session:

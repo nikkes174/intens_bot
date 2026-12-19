@@ -134,3 +134,14 @@ class LegacyPaymentReviewModel(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
+
+
+class CourseIntroModel(Base):
+    __tablename__ = "course_intro"
+
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True
+    )
+    video_file_id: Mapped[str] = mapped_column(
+        String, nullable=False
+    )
