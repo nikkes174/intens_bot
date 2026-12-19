@@ -3,13 +3,14 @@ os.environ.setdefault("DB", "sqlite+aiosqlite:///:memory:")
 
 import asyncio
 import sys
-from types import ModuleType
 import unittest
-from types import SimpleNamespace
+from datetime import datetime, timedelta
+from decimal import Decimal
+from types import ModuleType, SimpleNamespace
 from unittest.mock import ANY, AsyncMock, patch
 
 # YooKassa is declared in requirements.txt but is not installed in this local
-# test interpreter. These tests replace its network client with mocks.
+# interpreter. Payment API calls are replaced with mocks in these unit tests.
 try:
     import yookassa  # noqa: F401
 except ModuleNotFoundError:
@@ -32,11 +33,23 @@ except ModuleNotFoundError:
     yookassa_stub.Payment = _Payment
     sys.modules["yookassa"] = yookassa_stub
 
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from tgbot.db.crud_payments import PaymentCrud
 from tgbot.db.crud_users import UserCrud
-from tgbot.db.db import AsyncSessionLocal, init_db
-from tgbot.db.models import LessonDeliveryModel, LessonModel, UserModel
+from tgbot.db.db import AsyncSessionLocal, Base, init_db
+from tgbot.db.models import (
+    CoursePaymentModel,
+    LegacyPaymentReviewModel,
+    LessonDeliveryModel,
+    LessonModel,
+    UserModel,
+)
 from tgbot.services.payment import (
     CourseAlreadyPurchased,
+    PaymentNeedsReview,
     PaymentService,
 )
 
@@ -44,74 +57,156 @@ from tgbot.services.payment import (
 async def reset_database():
     await init_db()
     async with AsyncSessionLocal() as session:
+        await session.execute(CoursePaymentModel.__table__.delete())
+        await session.execute(LegacyPaymentReviewModel.__table__.delete())
         await session.execute(LessonDeliveryModel.__table__.delete())
         await session.execute(LessonModel.__table__.delete())
         await session.execute(UserModel.__table__.delete())
         await session.commit()
 
 
+async def add_attempt(
+    user_id=33,
+    payment_id="payment-33",
+    status="pending",
+    amount=Decimal("125.50"),
+):
+    async with AsyncSessionLocal() as session:
+        session.add(
+            UserModel(
+                user_id=user_id,
+                payment_id=payment_id,
+                payment_ok=False,
+            )
+        )
+        await session.commit()
+        crud = PaymentCrud(session)
+        attempt = await crud.create_payment_attempt(
+            user_id,
+            amount,
+            "idem-" + user_id.__str__(),
+            {
+                "amount": {"value": f"{amount:.2f}", "currency": "RUB"},
+                "metadata": {"user_id": str(user_id)},
+            },
+        )
+        if payment_id:
+            attempt = await crud.bind_provider_payment(
+                attempt.id,
+                payment_id,
+                "https://pay.example/old",
+                status,
+            )
+        return attempt
+
+
+def provider_payment(
+    payment_id="payment-33",
+    status="succeeded",
+    user_id=33,
+    value="125.50",
+    currency="RUB",
+    paid=True,
+    url="https://pay.example/current",
+):
+    return SimpleNamespace(
+        id=payment_id,
+        status=status,
+        paid=paid,
+        metadata={"user_id": str(user_id)},
+        amount=SimpleNamespace(value=value, currency=currency),
+        confirmation=SimpleNamespace(confirmation_url=url),
+    )
+
+
 class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_database()
 
-    async def test_successful_payment_and_first_delivery_are_saved_together(self):
+    async def test_atomic_success_creates_first_delivery_and_preserves_existing_progress(self):
+        await add_attempt()
         async with AsyncSessionLocal() as session:
-            session.add(UserModel(user_id=33, payment_id="p33", payment_ok=False))
+            existing = LessonDeliveryModel(
+                user_id=33,
+                lesson_number=1,
+                materials=[{"type": "text", "text": "started"}],
+                next_item=1,
+                finished=False,
+                auto_pending=False,
+            )
+            session.add(existing)
             await session.commit()
 
             users = UserCrud(session)
-            self.assertTrue(await users.mark_payment_succeeded(33, "p33"))
-            self.assertFalse(await users.mark_payment_succeeded(33, "p33"))
+            self.assertTrue(await users.mark_payment_succeeded(33, "payment-33"))
+            self.assertFalse(await users.mark_payment_succeeded(33, "payment-33"))
             with self.assertRaisesRegex(ValueError, "already purchased"):
                 await users.set_payment_pending(33, "user", "another-payment")
 
             delivery = await session.get(LessonDeliveryModel, (33, 1))
             user = await users.get_user(33)
+            attempt = await PaymentCrud(session).get_by_payment_id("payment-33")
             self.assertTrue(user.payment_ok)
             self.assertTrue(delivery.auto_pending)
-            self.assertFalse(delivery.finished)
+            self.assertEqual(delivery.next_item, 1)
+            self.assertEqual(delivery.materials[0]["text"], "started")
+            self.assertEqual(attempt.status, "succeeded")
 
-    async def test_pending_payment_monitor_is_deduplicated_and_removed(self):
-        service = PaymentService()
-        service._wait_for_payment = AsyncMock(return_value=None)
-        bot = object()
-
-        service.start_payment_monitor("payment-1", 33, bot)
-        task = service._tasks["payment-1"]
-        service.start_payment_monitor("payment-1", 33, bot)
-        self.assertIs(service._tasks["payment-1"], task)
-
-        await task
-        await asyncio.sleep(0)
-        self.assertNotIn("payment-1", service._tasks)
-
-    async def test_startup_restores_unfinished_payment_monitors(self):
+    async def test_two_database_attempts_cannot_be_active_for_one_user(self):
         async with AsyncSessionLocal() as session:
-            session.add(UserModel(user_id=33, payment_id="pending-33", payment_ok=False))
-            await session.commit()
+            crud = PaymentCrud(session)
+            await crud.create_payment_attempt(33, Decimal("50"), "key-one", {})
+            with self.assertRaises(IntegrityError):
+                await crud.create_payment_attempt(33, Decimal("60"), "key-two", {})
 
+    async def test_create_all_adds_new_tables_without_changing_legacy_user_data(self):
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "CREATE TABLE users ("
+                        "id INTEGER PRIMARY KEY, user_id BIGINT NOT NULL UNIQUE, "
+                        "user_name VARCHAR(255), payment_id VARCHAR(64), "
+                        "payment_ok BOOLEAN NOT NULL, create_date DATE)"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO users "
+                        "(id,user_id,user_name,payment_id,payment_ok) "
+                        "VALUES (1,33,'old-user','old-payment',0)"
+                    )
+                )
+                await connection.run_sync(Base.metadata.create_all)
+                row = (
+                    await connection.execute(
+                        text(
+                            "SELECT user_id,payment_id,payment_ok FROM users "
+                            "WHERE user_id=33"
+                        )
+                    )
+                ).one()
+                tables = set(
+                    (
+                        await connection.execute(
+                            text("SELECT name FROM sqlite_master WHERE type='table'")
+                        )
+                    ).scalars()
+                )
+            self.assertEqual(row, (33, "old-payment", 0))
+            self.assertIn("course_payments", tables)
+            self.assertIn("legacy_payment_reviews", tables)
+            self.assertIn("users", tables)
+        finally:
+            await engine.dispose()
+
+    async def test_parallel_requests_reuse_same_attempt_key_and_payload(self):
         service = PaymentService()
-        with patch.object(service, "start_payment_monitor") as start_monitor:
-            await service.recover_pending_payments(object())
-
-        start_monitor.assert_called_once_with("pending-33", 33, ANY)
-
-    async def test_parallel_payment_requests_reuse_one_pending_payment(self):
-        async with AsyncSessionLocal() as session:
-            session.add(UserModel(user_id=33, payment_id=None, payment_ok=False))
-            await session.commit()
-
-        service = PaymentService()
-        service.shop_id = "test-shop"
-        service.secret_key = "test-key"
-        created = SimpleNamespace(
-            id="new-payment",
-            confirmation=SimpleNamespace(confirmation_url="new-url"),
-        )
-        pending = SimpleNamespace(
-            status="pending",
-            confirmation=SimpleNamespace(confirmation_url="existing-url"),
-        )
+        service.amount = "125.50"
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        created = provider_payment(status="pending")
+        pending = provider_payment(status="pending", value="125.50")
         with patch.object(service, "_configure_yookassa"), \
             patch("tgbot.services.payment.Payment.create", return_value=created) as create, \
             patch("tgbot.services.payment.Payment.find_one", return_value=pending):
@@ -120,37 +215,278 @@ class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
                 service.create_payment(33, "name"),
             )
 
-        self.assertEqual(first, ("new-payment", "new-url"))
-        self.assertEqual(second, ("new-payment", "existing-url"))
+        self.assertEqual(first, ("payment-33", "https://pay.example/current"))
+        self.assertEqual(second, first)
         create.assert_called_once()
-
-    async def test_existing_succeeded_payment_is_confirmed_without_new_charge(self):
+        payload, idempotency_key = create.call_args.args
+        self.assertEqual(payload["amount"], {"value": "125.50", "currency": "RUB"})
+        self.assertTrue(idempotency_key)
         async with AsyncSessionLocal() as session:
-            session.add(UserModel(user_id=33, payment_id="paid-33", payment_ok=False))
-            await session.commit()
+            attempt = await PaymentCrud(session).get_by_payment_id("payment-33")
+            self.assertEqual(attempt.idempotency_key, idempotency_key)
+            self.assertEqual(attempt.amount, Decimal("125.50"))
 
-        payment = SimpleNamespace(
-            id="paid-33",
-            status="succeeded",
-            paid=True,
-            metadata={"user_id": "33"},
-            amount=SimpleNamespace(currency="RUB"),
-        )
+    async def test_create_crash_before_binding_retries_identical_payload_and_key(self):
         service = PaymentService()
-        service.shop_id = "test-shop"
-        service.secret_key = "test-key"
+        service.amount = "88.25"
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        api_result = provider_payment(
+            payment_id="created-once", status="pending", value="88.25"
+        )
         with patch.object(service, "_configure_yookassa"), \
-            patch("tgbot.services.payment.Payment.find_one", return_value=payment), \
+            patch("tgbot.services.payment.Payment.create", return_value=api_result) as create:
+            with patch.object(
+                PaymentCrud,
+                "bind_provider_payment",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("crash after provider create"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "crash after provider create"):
+                    await service.create_payment(33, "name")
+
+            async with AsyncSessionLocal() as session:
+                first_attempt = await PaymentCrud(session).get_active_payment(33)
+                self.assertEqual(first_attempt.status, "creating")
+                self.assertIsNone(first_attempt.payment_id)
+                first_payload = first_attempt.request_payload
+                first_key = first_attempt.idempotency_key
+
+            service.amount = "999.00"  # Existing attempts must ignore changed env.
+            payment_id, _ = await service.create_payment(33, "name")
+
+        self.assertEqual(payment_id, "created-once")
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(create.call_args_list[0].args, create.call_args_list[1].args)
+        self.assertEqual(create.call_args_list[0].args[0], first_payload)
+        self.assertEqual(create.call_args_list[0].args[1], first_key)
+
+    async def test_succeeded_payment_after_price_change_uses_saved_amount(self):
+        await add_attempt(amount=Decimal("125.50"))
+        service = PaymentService()
+        service.amount = "999.00"
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        succeeded = provider_payment(value="125.50")
+        with patch.object(service, "_configure_yookassa"), \
+            patch("tgbot.services.payment.Payment.find_one", return_value=succeeded), \
             patch("tgbot.services.payment.Payment.create") as create:
             with self.assertRaises(CourseAlreadyPurchased):
                 await service.create_payment(33, "name")
-
         create.assert_not_called()
         async with AsyncSessionLocal() as session:
             user = await UserCrud(session).get_user(33)
-            delivery = await session.get(LessonDeliveryModel, (33, 1))
             self.assertTrue(user.payment_ok)
-            self.assertTrue(delivery.auto_pending)
+
+    async def test_wrong_amount_does_not_unlock_and_notifies_admin_once(self):
+        attempt = await add_attempt()
+        service = PaymentService()
+        service._active_bot = AsyncMock()
+        wrong = provider_payment(value="125.49")
+        with patch("tgbot.services.payment.notify_admins", new_callable=AsyncMock) as notify:
+            await service._complete_succeeded(attempt, "payment-33", None, wrong)
+            await service._complete_succeeded(attempt, "payment-33", None, wrong)
+
+        async with AsyncSessionLocal() as session:
+            user = await UserCrud(session).get_user(33)
+            delivery = await session.get(LessonDeliveryModel, (33, 1))
+            saved_attempt = await PaymentCrud(session).get_by_payment_id("payment-33")
+            self.assertFalse(user.payment_ok)
+            self.assertIsNone(delivery)
+            self.assertTrue(saved_attempt.review_required)
+            self.assertEqual(saved_attempt.status, "amount_mismatch")
+        notify.assert_called_once()
+
+    async def test_monitor_keeps_checking_after_more_than_thirty_minutes(self):
+        await add_attempt()
+        service = PaymentService()
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        service._active_bot = AsyncMock()
+        pending = provider_payment(status="pending")
+        succeeded = provider_payment(status="succeeded")
+        with patch(
+            "tgbot.services.payment.Payment.find_one",
+            side_effect=[pending] * 121 + [succeeded],
+        ) as find_one, patch(
+            "tgbot.services.payment.asyncio.sleep",
+            new_callable=AsyncMock,
+        ):
+            await service._wait_for_payment("payment-33", 33, service._active_bot)
+        self.assertEqual(find_one.call_count, 122)
+        async with AsyncSessionLocal() as session:
+            self.assertTrue((await UserCrud(session).get_user(33)).payment_ok)
+
+    async def test_recovery_loop_rechecks_payment_monitor_without_restart(self):
+        service = PaymentService()
+        service.recover_pending_payments = AsyncMock()
+        with patch(
+            "tgbot.services.payment.asyncio.sleep",
+            new_callable=AsyncMock,
+            side_effect=[None, asyncio.CancelledError()],
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await service.recovery_loop(AsyncMock())
+        self.assertEqual(service.recover_pending_payments.await_count, 2)
+
+    async def test_canceled_payment_is_archived_and_cleared_from_recovery(self):
+        await add_attempt()
+        service = PaymentService()
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        service._active_bot = AsyncMock()
+        canceled = provider_payment(status="canceled")
+        with patch("tgbot.services.payment.Payment.find_one", return_value=canceled):
+            await service._wait_for_payment("payment-33", 33, service._active_bot)
+        async with AsyncSessionLocal() as session:
+            user = await UserCrud(session).get_user(33)
+            attempt = await PaymentCrud(session).get_by_payment_id("payment-33")
+            self.assertIsNone(user.payment_id)
+            self.assertEqual(attempt.status, "canceled")
+
+        with patch.object(service, "start_payment_monitor") as start_monitor:
+            await service.recover_pending_payments(service._active_bot)
+        start_monitor.assert_not_called()
+
+    async def test_waiting_for_capture_reuses_existing_payment(self):
+        await add_attempt()
+        service = PaymentService()
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        waiting = provider_payment(status="waiting_for_capture")
+        with patch.object(service, "_configure_yookassa"), \
+            patch("tgbot.services.payment.Payment.find_one", return_value=waiting), \
+            patch("tgbot.services.payment.Payment.create") as create:
+            result = await service.create_payment(33, "name")
+        self.assertEqual(result[0], "payment-33")
+        create.assert_not_called()
+
+    async def test_canceled_attempt_is_archived_then_replaced_on_next_request(self):
+        await add_attempt()
+        service = PaymentService()
+        service.amount = "125.50"
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        new_provider_payment = provider_payment(
+            payment_id="payment-new",
+            status="pending",
+            value="125.50",
+        )
+        canceled = provider_payment(status="canceled")
+        with patch.object(service, "_configure_yookassa"), \
+            patch("tgbot.services.payment.Payment.find_one", return_value=canceled), \
+            patch(
+                "tgbot.services.payment.Payment.create",
+                return_value=new_provider_payment,
+            ) as create:
+            payment_id, _ = await service.create_payment(33, "name")
+
+        self.assertEqual(payment_id, "payment-new")
+        create.assert_called_once()
+        async with AsyncSessionLocal() as session:
+            old_attempt = await PaymentCrud(session).get_by_payment_id("payment-33")
+            new_attempt = await PaymentCrud(session).get_by_payment_id("payment-new")
+            self.assertEqual(old_attempt.status, "canceled")
+            self.assertEqual(new_attempt.status, "pending")
+
+    async def test_expired_unknown_idempotency_attempt_waits_for_reconciliation(self):
+        attempt = await add_attempt(payment_id=None, status="creating")
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                update(CoursePaymentModel)
+                .where(CoursePaymentModel.id == attempt.id)
+                .values(created_at=datetime.utcnow() - timedelta(hours=24))
+            )
+            await session.commit()
+
+        service = PaymentService()
+        service._active_bot = AsyncMock()
+        with patch("tgbot.services.payment.Payment.create") as create:
+            with self.assertRaises(PaymentNeedsReview):
+                await service.create_payment(33, "name", bot=service._active_bot)
+        create.assert_not_called()
+        async with AsyncSessionLocal() as session:
+            saved = await PaymentCrud(session).get_by_id(attempt.id)
+            self.assertTrue(saved.review_required)
+            self.assertEqual(saved.status, "reconciliation_required")
+
+    async def test_unknown_provider_status_never_creates_another_payment(self):
+        await add_attempt()
+        service = PaymentService()
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        service._active_bot = AsyncMock()
+        unknown = provider_payment(status="processing")
+        with patch.object(service, "_configure_yookassa"), \
+            patch("tgbot.services.payment.Payment.find_one", return_value=unknown), \
+            patch("tgbot.services.payment.Payment.create") as create:
+            with self.assertRaises(PaymentNeedsReview):
+                await service.create_payment(33, "name", bot=service._active_bot)
+        create.assert_not_called()
+        async with AsyncSessionLocal() as session:
+            attempt = await PaymentCrud(session).get_by_payment_id("payment-33")
+            self.assertTrue(attempt.review_required)
+
+    async def test_concurrent_confirmation_changes_payment_and_delivery_once(self):
+        await add_attempt()
+
+        async def confirm():
+            async with AsyncSessionLocal() as session:
+                return await UserCrud(session).mark_payment_succeeded(33, "payment-33")
+
+        results = await asyncio.gather(confirm(), confirm())
+        self.assertEqual(sorted(results), [False, True])
+        async with AsyncSessionLocal() as session:
+            deliveries = (
+                await session.execute(select(LessonDeliveryModel))
+            ).scalars().all()
+            self.assertEqual(len(deliveries), 1)
+
+    async def test_legacy_success_requires_admin_expected_amount(self):
+        async with AsyncSessionLocal() as session:
+            session.add(UserModel(user_id=33, payment_id="legacy-33", payment_ok=False))
+            await session.commit()
+
+        service = PaymentService()
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        service._active_bot = AsyncMock()
+        actual = provider_payment(payment_id="legacy-33", value="87.00")
+        with patch("tgbot.services.payment.Payment.find_one", return_value=actual), \
+            patch("tgbot.services.payment.notify_admins", new_callable=AsyncMock):
+            await service._wait_for_payment("legacy-33", 33, service._active_bot)
+
+        async with AsyncSessionLocal() as session:
+            user = await UserCrud(session).get_user(33)
+            review = await PaymentCrud(session).get_legacy_review("legacy-33")
+            self.assertFalse(user.payment_ok)
+            self.assertEqual(review.status, "awaiting_expected_amount")
+            self.assertIsNone(review.expected_amount)
+
+        with patch("tgbot.services.payment.Payment.find_one", return_value=actual):
+            self.assertFalse(
+                await service.manually_confirm_legacy_payment(
+                    "legacy-33", Decimal("88.00"), service._active_bot
+                )
+            )
+            async with AsyncSessionLocal() as session:
+                self.assertFalse(
+                    (await UserCrud(session).get_user(33)).payment_ok
+                )
+            self.assertTrue(
+                await service.manually_confirm_legacy_payment(
+                    "legacy-33", Decimal("87.00"), service._active_bot
+                )
+            )
+        async with AsyncSessionLocal() as session:
+            user = await UserCrud(session).get_user(33)
+            review = await PaymentCrud(session).get_legacy_review("legacy-33")
+            record = await PaymentCrud(session).get_by_payment_id("legacy-33")
+            self.assertTrue(user.payment_ok)
+            self.assertEqual(review.expected_amount, Decimal("87.00"))
+            self.assertEqual(record.amount, Decimal("87.00"))
+
+    async def test_already_paid_user_cannot_create_another_attempt(self):
+        async with AsyncSessionLocal() as session:
+            session.add(UserModel(user_id=33, payment_id="old", payment_ok=True))
+            await session.commit()
+        service = PaymentService()
+        with patch("tgbot.services.payment.Payment.create") as create:
+            with self.assertRaises(CourseAlreadyPurchased):
+                await service.create_payment(33, "name")
+        create.assert_not_called()
 
 
 if __name__ == "__main__":

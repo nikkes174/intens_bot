@@ -32,6 +32,8 @@ async def init_db():
         UserModel,
         LessonModel,
         LessonDeliveryModel,
+        CoursePaymentModel,
+        LegacyPaymentReviewModel,
     )
 
     async with engine.begin() as conn:

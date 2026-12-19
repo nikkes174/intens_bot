@@ -1,10 +1,11 @@
 from datetime import date
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tgbot.db.models import LessonDeliveryModel, UserModel
+from tgbot.db.models import CoursePaymentModel, LessonDeliveryModel, UserModel
 
 
 class UserCrud:
@@ -40,7 +41,12 @@ class UserCrud:
         return result.scalar_one_or_none()
 
     async def set_payment_pending(
-        self, user_id: int, user_name: Optional[str], payment_id: str
+        self,
+        user_id: int,
+        user_name: Optional[str],
+        payment_id: str,
+        *,
+        commit: bool = True,
     ) -> UserModel:
         user = await self.get_user(user_id)
         if user is not None and user.payment_ok:
@@ -58,24 +64,64 @@ class UserCrud:
 
         user.payment_id = payment_id
         user.payment_ok = False
-        await self.session.commit()
-        await self.session.refresh(user)
+        if commit:
+            await self.session.commit()
+            await self.session.refresh(user)
         return user
 
-    async def mark_payment_succeeded(self, user_id: int, payment_id: str) -> bool:
-        user = await self.get_user(user_id)
-        if user is None or user.payment_id != payment_id:
+    async def mark_payment_succeeded(
+        self,
+        user_id: int,
+        payment_id: str,
+        *,
+        commit: bool = True,
+    ) -> bool:
+        attempt_result = await self.session.execute(
+            select(CoursePaymentModel).where(
+                CoursePaymentModel.payment_id == payment_id
+            )
+        )
+        attempt = attempt_result.scalar_one_or_none()
+        if attempt is not None and (
+            attempt.user_id != user_id
+            or attempt.review_required
+            or attempt.status
+            not in ("creating", "pending", "waiting_for_capture", "succeeded")
+        ):
             return False
 
-        already_paid = user.payment_ok
-        user.payment_ok = True
-        delivery = await self.session.get(
-            LessonDeliveryModel,
-            (user_id, 1),
+        result = await self.session.execute(
+            update(UserModel)
+            .where(
+                UserModel.user_id == user_id,
+                UserModel.payment_id == payment_id,
+                UserModel.payment_ok.is_(False),
+            )
+            .values(payment_ok=True)
         )
-        if delivery is None:
-            self.session.add(
-                LessonDeliveryModel(
+        newly_paid = result.rowcount == 1
+        if newly_paid:
+            await self.session.execute(
+                update(CoursePaymentModel)
+                .where(
+                    CoursePaymentModel.payment_id == payment_id,
+                    CoursePaymentModel.user_id == user_id,
+                )
+                .values(status="succeeded", review_required=False)
+            )
+
+            await self.session.execute(
+                update(LessonDeliveryModel)
+                .where(
+                    LessonDeliveryModel.user_id == user_id,
+                    LessonDeliveryModel.lesson_number == 1,
+                    LessonDeliveryModel.finished.is_(False),
+                )
+                .values(auto_pending=True)
+            )
+            await self.session.execute(
+                sqlite_insert(LessonDeliveryModel)
+                .values(
                     user_id=user_id,
                     lesson_number=1,
                     materials=[],
@@ -83,19 +129,28 @@ class UserCrud:
                     finished=False,
                     auto_pending=True,
                 )
+                .on_conflict_do_nothing(
+                    index_elements=["user_id", "lesson_number"]
+                )
             )
-        elif not delivery.finished:
-            delivery.auto_pending = True
 
-        await self.session.commit()
-        return not already_paid
+        if commit:
+            await self.session.commit()
+        return newly_paid
 
-    async def clear_canceled_payment(self, user_id: int, payment_id: str) -> bool:
+    async def clear_canceled_payment(
+        self,
+        user_id: int,
+        payment_id: str,
+        *,
+        commit: bool = True,
+    ) -> bool:
         user = await self.get_user(user_id)
         if user is None or user.payment_ok or user.payment_id != payment_id:
             return False
         user.payment_id = None
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
         return True
 
     async def has_successful_payment(self, user_id: int) -> bool:

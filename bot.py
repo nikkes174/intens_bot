@@ -19,7 +19,7 @@ except ImportError:  # aiogram 3.1 exposes defaults directly on Bot.
 
 from tgbot.config import load_config, Config
 from tgbot.db.db import init_db
-from tgbot.handlers.admin import admin_router
+from tgbot.handlers.admin import admin_router, cancel_admin_background_tasks
 from tgbot.handlers.user import user_router
 from tgbot.middlewares.config import ConfigMiddleware
 from tgbot.services.payment import payment_service
@@ -38,6 +38,11 @@ async def on_startup(bot: Bot, admin_ids: list[int]):
                 [
                     *commands,
                     BotCommand(command="admin", description="Управление курсом"),
+                    BotCommand(
+                        command="confirm_payment",
+                        description="Сверить старый платёж",
+                    ),
+                    BotCommand(command="cancel", description="Отменить загрузку"),
                 ],
                 scope=BotCommandScopeChat(chat_id=admin_id),
             )
@@ -98,6 +103,7 @@ async def main():
     finally:
         recovery_task.cancel()
         await asyncio.gather(recovery_task, return_exceptions=True)
+        await cancel_admin_background_tasks()
 
         tasks = list(payment_service._tasks.values())
         for task in tasks:

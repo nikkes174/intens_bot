@@ -4,15 +4,26 @@ os.environ.setdefault("DB", "sqlite+aiosqlite:///:memory:")
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.methods import SendMessage
+
 from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.db import AsyncSessionLocal, init_db
-from tgbot.db.models import LessonDeliveryModel, LessonModel, UserModel
+from tgbot.db.models import (
+    CoursePaymentModel,
+    LegacyPaymentReviewModel,
+    LessonDeliveryModel,
+    LessonModel,
+    UserModel,
+)
 from tgbot.services.lessons import send_lesson
 
 
 async def reset_database():
     await init_db()
     async with AsyncSessionLocal() as session:
+        await session.execute(CoursePaymentModel.__table__.delete())
+        await session.execute(LegacyPaymentReviewModel.__table__.delete())
         await session.execute(LessonDeliveryModel.__table__.delete())
         await session.execute(LessonModel.__table__.delete())
         await session.execute(UserModel.__table__.delete())
@@ -98,6 +109,90 @@ class LessonDeliveryTests(unittest.IsolatedAsyncioTestCase):
         async with AsyncSessionLocal() as session:
             delivery = await LessonCrud(session).get_delivery(11, 6)
             self.assertTrue(delivery.finished)
+
+    async def test_repeated_next_lesson_press_does_not_create_duplicate_navigation(self):
+        bot = AsyncMock()
+        with patch("tgbot.services.lessons.send_material", new_callable=AsyncMock):
+            await send_lesson(bot, 11, 1)
+            await send_lesson(bot, 11, 2)
+            message_count = bot.send_message.await_count
+            self.assertTrue(await send_lesson(bot, 11, 2))
+
+        self.assertEqual(bot.send_message.await_count, message_count)
+
+    async def test_telegram_retry_after_is_respected_and_delivery_resumes(self):
+        bot = AsyncMock()
+        retry = TelegramRetryAfter(
+            method=SendMessage(chat_id=11, text="test"),
+            message="slow down",
+            retry_after=3,
+        )
+        with patch(
+            "tgbot.services.lessons.send_material",
+            new_callable=AsyncMock,
+            side_effect=[retry, None, None],
+        ) as send, patch(
+            "tgbot.services.lessons.asyncio.sleep",
+            new_callable=AsyncMock,
+        ) as sleep:
+            self.assertTrue(await send_lesson(bot, 11, 1))
+
+        sleep.assert_awaited_once_with(3.0)
+        self.assertEqual(send.await_count, 3)
+
+    async def test_forbidden_user_stops_automatic_delivery_retries(self):
+        bot = AsyncMock()
+        forbidden = TelegramForbiddenError(
+            method=SendMessage(chat_id=11, text="test"),
+            message="bot was blocked by the user",
+        )
+        with patch("tgbot.services.lessons.send_material", new_callable=AsyncMock) as send, \
+            patch("tgbot.services.lessons.notify_admins", new_callable=AsyncMock):
+            send.side_effect = [forbidden]
+            with self.assertRaises(TelegramForbiddenError):
+                await send_lesson(bot, 11, 1)
+
+        async with AsyncSessionLocal() as session:
+            delivery = await LessonCrud(session).get_delivery(11, 1)
+            self.assertFalse(delivery.auto_pending)
+            self.assertEqual(delivery.next_item, 0)
+
+    async def test_republished_lesson_repairs_only_unsent_damaged_file(self):
+        bot = AsyncMock()
+        bad_file = TelegramBadRequest(
+            method=SendMessage(chat_id=11, text="test"),
+            message="wrong file identifier",
+        )
+        with patch(
+            "tgbot.services.lessons.send_material",
+            new_callable=AsyncMock,
+            side_effect=[None, bad_file, None],
+        ) as send, patch(
+            "tgbot.services.lessons.notify_admins",
+            new_callable=AsyncMock,
+        ):
+            with self.assertRaises(TelegramBadRequest):
+                await send_lesson(bot, 11, 1)
+            async with AsyncSessionLocal() as session:
+                delivery = await LessonCrud(session).get_delivery(11, 1)
+                self.assertEqual(delivery.next_item, 1)
+                self.assertFalse(delivery.auto_pending)
+                self.assertTrue(delivery.materials[1]["_needs_repair"])
+                await LessonCrud(session).publish_lesson(
+                    1,
+                    [{"type": "document", "file_id": "fixed-file-id"}],
+                )
+                delivery = await LessonCrud(session).get_delivery(11, 1)
+                self.assertTrue(delivery.auto_pending)
+
+            self.assertTrue(await send_lesson(bot, 11, 1))
+
+        repaired_item = send.await_args_list[2].args[2]
+        self.assertEqual(repaired_item["file_id"], "fixed-file-id")
+        async with AsyncSessionLocal() as session:
+            delivery = await LessonCrud(session).get_delivery(11, 1)
+            self.assertTrue(delivery.finished)
+            self.assertNotIn("_needs_repair", delivery.materials[1])
 
 
 if __name__ == "__main__":

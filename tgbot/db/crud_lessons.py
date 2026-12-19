@@ -29,6 +29,20 @@ class LessonCrud:
 
         lesson.materials = list(materials)
         lesson.is_published = True
+
+        deliveries = await self.session.execute(
+            select(LessonDeliveryModel).where(
+                LessonDeliveryModel.lesson_number == number,
+                LessonDeliveryModel.finished.is_(False),
+            )
+        )
+        for delivery in deliveries.scalars():
+            if delivery.next_item >= len(delivery.materials):
+                continue
+            failed_material = delivery.materials[delivery.next_item]
+            if failed_material.get("_needs_repair"):
+                delivery.auto_pending = True
+
         await self.session.commit()
         return lesson
 

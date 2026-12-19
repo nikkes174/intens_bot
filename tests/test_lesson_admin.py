@@ -1,20 +1,56 @@
 import os
 os.environ.setdefault("DB", "sqlite+aiosqlite:///:memory:")
 
+import asyncio
+import sys
+import time
 import unittest
+from types import ModuleType
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+try:
+    import yookassa  # noqa: F401
+except ModuleNotFoundError:
+    yookassa_stub = ModuleType("yookassa")
+    yookassa_stub.Configuration = type("Configuration", (), {})
+    yookassa_stub.Payment = type(
+        "Payment",
+        (),
+        {
+            "create": staticmethod(lambda *args, **kwargs: None),
+            "find_one": staticmethod(lambda *args, **kwargs: None),
+        },
+    )
+    sys.modules["yookassa"] = yookassa_stub
 
 from tgbot.config import Config, Miscellaneous, TgBot
 from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.db import AsyncSessionLocal, init_db
-from tgbot.db.models import LessonDeliveryModel, LessonModel, UserModel
+from tgbot.db.models import (
+    CoursePaymentModel,
+    LegacyPaymentReviewModel,
+    LessonDeliveryModel,
+    LessonModel,
+    UserModel,
+)
 from tgbot.filters.admin import AdminFilter
 from tgbot.services.lesson_materials import extract_material
+from tgbot.handlers.admin import (
+    ALBUM_QUIET_SECONDS,
+    AdminLessonStates,
+    _is_not_service_command,
+    _matches_upload_session,
+    _save_upload_after_album_settles,
+    ordered_upload_materials,
+)
 
 
 async def clear_database():
     await init_db()
     async with AsyncSessionLocal() as session:
+        await session.execute(CoursePaymentModel.__table__.delete())
+        await session.execute(LegacyPaymentReviewModel.__table__.delete())
         await session.execute(LessonDeliveryModel.__table__.delete())
         await session.execute(LessonModel.__table__.delete())
         await session.execute(UserModel.__table__.delete())
@@ -123,6 +159,100 @@ class LessonAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(photo["file_id"], "photo-id")
         self.assertEqual(video["type"], "video")
         self.assertEqual(document["file_id"], "document-id")
+
+    async def test_old_save_and_cancel_buttons_are_rejected_for_new_upload(self):
+        class State:
+            async def get_state(self):
+                return AdminLessonStates.waiting_materials.state
+
+        for action in ("admin_save_lesson", "admin_cancel_upload"):
+            callback = SimpleNamespace(
+                data=f"{action}:1:old-session",
+                answer=AsyncMock(),
+            )
+            result = await _matches_upload_session(
+                callback,
+                State(),
+                {"lesson_number": 2, "upload_id": "new-session"},
+            )
+            self.assertIsNone(result)
+            callback.answer.assert_awaited_once_with(
+                "Эта кнопка устарела.", show_alert=True
+            )
+
+    async def test_service_commands_are_not_accepted_as_lesson_text(self):
+        for command in ("/start", "/lessons", "/admin", "/cancel"):
+            self.assertFalse(
+                await _is_not_service_command(SimpleNamespace(text=command))
+            )
+        self.assertTrue(await _is_not_service_command(SimpleNamespace(text=None)))
+        self.assertTrue(await _is_not_service_command(SimpleNamespace(text="lesson text")))
+
+    async def test_album_is_waited_out_and_materials_are_sorted_by_message_id(self):
+        class FakeState:
+            def __init__(self):
+                self.data = {
+                    "lesson_number": 1,
+                    "upload_id": "upload-1",
+                    "materials": [
+                        {"type": "text", "text": "second", "_source_message_id": 12},
+                        {"type": "text", "text": "first", "_source_message_id": 11},
+                    ],
+                    "media_group_last_seen": {"album-1": time.monotonic()},
+                }
+                self.current_state = AdminLessonStates.waiting_materials.state
+
+            async def get_data(self):
+                return self.data
+
+            async def get_state(self):
+                return self.current_state
+
+            async def clear(self):
+                self.current_state = None
+                self.data = {}
+
+        state = FakeState()
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=707),
+            message=SimpleNamespace(
+                answer=AsyncMock(),
+                edit_reply_markup=AsyncMock(),
+            ),
+        )
+
+        async def late_album_update():
+            await asyncio.sleep(0.3)
+            state.data["materials"].append(
+                {"type": "text", "text": "third", "_source_message_id": 13}
+            )
+            state.data["media_group_last_seen"]["album-1"] = time.monotonic()
+
+        with patch("tgbot.handlers.admin.ALBUM_QUIET_SECONDS", 0.5), \
+            patch("tgbot.handlers.admin.ALBUM_MAX_WAIT_SECONDS", 3):
+            await asyncio.gather(
+                _save_upload_after_album_settles(
+                    callback, state, 1, "upload-1"
+                ),
+                late_album_update(),
+            )
+
+        async with AsyncSessionLocal() as session:
+            lesson = await LessonCrud(session).get_lesson(1)
+            self.assertEqual(
+                [item["text"] for item in lesson.materials],
+                ["first", "second", "third"],
+            )
+
+        self.assertEqual(
+            ordered_upload_materials(
+                [
+                    {"text": "b", "_source_message_id": 2},
+                    {"text": "a", "_source_message_id": 1},
+                ]
+            ),
+            [{"text": "a"}, {"text": "b"}],
+        )
 
 
 if __name__ == "__main__":

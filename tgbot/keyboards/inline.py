@@ -61,10 +61,16 @@ def admin_lesson_keyboard(number):
     return builder.as_markup()
 
 
-def admin_upload_keyboard():
+def admin_upload_keyboard(number: int, upload_id: str):
     builder = InlineKeyboardBuilder()
-    builder.button(text="💾 Сохранить урок", callback_data="admin_save_lesson")
-    builder.button(text="❌ Отменить", callback_data="admin_cancel_upload")
+    builder.button(
+        text="💾 Сохранить урок",
+        callback_data=f"admin_save_lesson:{number}:{upload_id}",
+    )
+    builder.button(
+        text="❌ Отменить",
+        callback_data=f"admin_cancel_upload:{number}:{upload_id}",
+    )
     builder.adjust(1)
     return builder.as_markup()
 

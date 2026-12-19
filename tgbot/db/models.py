@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import (
@@ -9,6 +10,11 @@ from sqlalchemy import (
     Boolean,
     JSON,
     CheckConstraint,
+    DateTime,
+    Index,
+    Numeric,
+    func,
+    text,
 )
 from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import Mapped, mapped_column
@@ -55,3 +61,76 @@ class LessonDeliveryModel(Base):
     next_item: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     finished: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     auto_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class CoursePaymentModel(Base):
+    __tablename__ = "course_payments"
+    __table_args__ = (
+        Index(
+            "uq_course_payments_one_active_per_user",
+            "user_id",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('creating', 'pending', 'waiting_for_capture') "
+                "OR review_required = 1"
+            ),
+            postgresql_where=text(
+                "status IN ('creating', 'pending', 'waiting_for_capture') "
+                "OR review_required IS TRUE"
+            ),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    payment_id: Mapped[Optional[str]] = mapped_column(
+        String(64), unique=True, nullable=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(
+        String(3), nullable=False, default="RUB"
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="creating"
+    )
+    confirmation_url: Mapped[Optional[str]] = mapped_column(
+        String(2048), nullable=True
+    )
+    request_payload: Mapped[dict] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    review_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    review_notified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+
+class LegacyPaymentReviewModel(Base):
+    """Review queue for legacy payments that have no saved expected amount."""
+
+    __tablename__ = "legacy_payment_reviews"
+
+    payment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    observed_amount: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(12, 2), nullable=True
+    )
+    currency: Mapped[Optional[str]] = mapped_column(String(3), nullable=True)
+    expected_amount: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(12, 2), nullable=True
+    )
+    admin_notified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )

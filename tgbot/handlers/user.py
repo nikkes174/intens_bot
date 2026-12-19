@@ -1,6 +1,8 @@
 from html import escape
+from contextlib import suppress
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
@@ -14,12 +16,25 @@ from tgbot.keyboards.inline import (
     resume_course_keyboard,
 )
 from tgbot.services.lessons import resume_course, send_lesson
-from tgbot.services.payment import CourseAlreadyPurchased, payment_service
+from tgbot.services.delivery_errors import handle_delivery_error
+from tgbot.services.payment import (
+    CourseAlreadyPurchased,
+    PaymentNeedsReview,
+    payment_service,
+)
 
 
 user_router = Router()
 user_router.message.filter(F.chat.type == "private")
 user_router.callback_query.filter(F.message.chat.type == "private")
+
+
+async def _safe_course_call(bot: Bot, user_id: int, function, *args, **kwargs):
+    try:
+        return await function(*args, **kwargs)
+    except Exception as error:
+        await handle_delivery_error(bot, user_id, error)
+        return False
 
 
 @user_router.message(CommandStart())
@@ -56,7 +71,13 @@ async def access_ok(callback_query: CallbackQuery, bot: Bot):
         )
 
     if paid:
-        await resume_course(bot, callback_query.from_user.id)
+        await _safe_course_call(
+            bot,
+            callback_query.from_user.id,
+            resume_course,
+            bot,
+            callback_query.from_user.id,
+        )
         return
 
     await callback_query.message.answer(
@@ -76,7 +97,13 @@ async def pay_one_month(callback_query: CallbackQuery, bot: Bot):
         ready = await LessonCrud(session).course_ready()
 
     if paid:
-        await resume_course(bot, callback_query.from_user.id)
+        await _safe_course_call(
+            bot,
+            callback_query.from_user.id,
+            resume_course,
+            bot,
+            callback_query.from_user.id,
+        )
         return
 
     if not ready:
@@ -89,9 +116,22 @@ async def pay_one_month(callback_query: CallbackQuery, bot: Bot):
         payment_id, payment_url = await payment_service.create_payment(
             callback_query.from_user.id,
             callback_query.from_user.username,
+            bot=bot,
         )
     except CourseAlreadyPurchased:
-        await resume_course(bot, callback_query.from_user.id)
+        await _safe_course_call(
+            bot,
+            callback_query.from_user.id,
+            resume_course,
+            bot,
+            callback_query.from_user.id,
+        )
+        return
+    except PaymentNeedsReview:
+        await callback_query.message.answer(
+            "Платёж требует сверки. Доступ сохранён, администратор проверит "
+            "операцию; новый платёж пока не создаётся."
+        )
         return
     except Exception:
         await callback_query.message.answer(
@@ -132,15 +172,37 @@ async def open_course_lesson(callback: CallbackQuery, bot: Bot):
         number = int(callback.data.split(":", 1)[1])
     except (ValueError, IndexError):
         return
-    await send_lesson(bot, callback.from_user.id, number)
+    success = await _safe_course_call(
+        bot,
+        callback.from_user.id,
+        send_lesson,
+        bot,
+        callback.from_user.id,
+        number,
+    )
+    if success:
+        with suppress(TelegramBadRequest):
+            await callback.message.edit_reply_markup(reply_markup=None)
 
 
 @user_router.callback_query(F.data == "course_resume")
 async def course_resume(callback: CallbackQuery, bot: Bot):
     await callback.answer()
-    await resume_course(bot, callback.from_user.id)
+    await _safe_course_call(
+        bot,
+        callback.from_user.id,
+        resume_course,
+        bot,
+        callback.from_user.id,
+    )
 
 
 @user_router.message(Command("lessons"))
 async def course_command(message: Message, bot: Bot):
-    await resume_course(bot, message.from_user.id)
+    await _safe_course_call(
+        bot,
+        message.from_user.id,
+        resume_course,
+        bot,
+        message.from_user.id,
+    )
