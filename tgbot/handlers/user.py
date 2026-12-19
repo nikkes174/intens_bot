@@ -1,43 +1,63 @@
-import re
-from aiogram import Router, Dispatcher, F, Bot, types
-from aiogram.filters import CommandStart
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ChatJoinRequest, Message
+from html import escape
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, Message
+
+from tgbot.db.crud_lessons import LessonCrud
+from tgbot.db.crud_users import UserCrud
+from tgbot.db.db import AsyncSessionLocal
 from tgbot.handlers.handlers_texts import ACCES_HANDLER, START_TEXT
-from tgbot.keyboards.inline import first_start_keyboard, to_back, access_kb
-from tgbot.services.payment import payment_service
+from tgbot.keyboards.inline import (
+    access_kb,
+    first_start_keyboard,
+    resume_course_keyboard,
+)
+from tgbot.services.lessons import resume_course, send_lesson
+from tgbot.services.payment import CourseAlreadyPurchased, payment_service
+
 
 user_router = Router()
-dp = Dispatcher()
-API_URL = "http://localhost:8000"
-
-
-class BroadcastStates(StatesGroup):
-    waiting_for_message = State()
-
-
-def escape_markdown_v2(text: str) -> str:
-    escape_chars = r'\_*[]()~`>#+-=|{}.!'
-    return re.sub(f"([{re.escape(escape_chars)}])", r'\\\1', text)
+user_router.message.filter(F.chat.type == "private")
+user_router.callback_query.filter(F.message.chat.type == "private")
 
 
 @user_router.message(CommandStart())
 async def user_start(message: Message):
     try:
         await message.delete()
-    except Exception as e:
-        print(f"⚠️ Ошибка удаления сообщения: {e}")
+    except Exception:
+        pass
+
+    async with AsyncSessionLocal() as session:
+        paid = await UserCrud(session).has_successful_payment(message.from_user.id)
+
+    if paid:
+        await message.answer(
+            "📚 <b>Ваш курс</b>\n\nУ вас уже есть доступ ко всем 6 урокам.",
+            reply_markup=resume_course_keyboard(),
+        )
+        return
 
     await message.answer(
         ACCES_HANDLER,
         reply_markup=access_kb(),
         parse_mode="HTML",
-        disable_web_page_preview=True
+        disable_web_page_preview=True,
     )
 
+
 @user_router.callback_query(F.data == "access_ok")
-async def access_ok(callback_query: types.CallbackQuery):
+async def access_ok(callback_query: CallbackQuery, bot: Bot):
     await callback_query.answer()
+    async with AsyncSessionLocal() as session:
+        paid = await UserCrud(session).has_successful_payment(
+            callback_query.from_user.id
+        )
+
+    if paid:
+        await resume_course(bot, callback_query.from_user.id)
+        return
 
     await callback_query.message.answer(
         START_TEXT,
@@ -47,34 +67,80 @@ async def access_ok(callback_query: types.CallbackQuery):
 
 
 @user_router.callback_query(F.data == "paying_for_subscriptions")
-async def pay_one_month(callback_query: types.CallbackQuery, bot: Bot):
+async def pay_one_month(callback_query: CallbackQuery, bot: Bot):
     await callback_query.answer()
+
+    async with AsyncSessionLocal() as session:
+        users = UserCrud(session)
+        paid = await users.has_successful_payment(callback_query.from_user.id)
+        ready = await LessonCrud(session).course_ready()
+
+    if paid:
+        await resume_course(bot, callback_query.from_user.id)
+        return
+
+    if not ready:
+        await callback_query.message.answer(
+            "Курс пока недоступен для покупки."
+        )
+        return
 
     try:
         payment_id, payment_url = await payment_service.create_payment(
             callback_query.from_user.id,
             callback_query.from_user.username,
         )
+    except CourseAlreadyPurchased:
+        await resume_course(bot, callback_query.from_user.id)
+        return
     except Exception:
-        await callback_query.message.answer("Не удалось создать ссылку на оплату. Попробуйте позже.")
+        await callback_query.message.answer(
+            "Не удалось создать ссылку на оплату. Попробуйте позже."
+        )
+        return
+
+    payment_service.start_payment_monitor(
+        payment_id, callback_query.from_user.id, bot
+    )
+    if not payment_url:
+        await bot.send_message(
+            callback_query.from_user.id,
+            "Для вас уже создан платёж, но ссылка недоступна. "
+            "Если вы открывали её ранее, завершите оплату по ней; "
+            "бот продолжит проверять статус.",
+        )
         return
 
     text = (
-        f"<a href=\"{payment_url}\">👉 Нажмите сюда, чтобы перейти к оплате</a>\n\n"
-        "После оплаты, в течении минуты, вы получите доступ в закрытый канал🔐"
+        f'<a href="{escape(payment_url, quote=True)}">'
+        "👉 Нажмите сюда, чтобы перейти к оплате"
+        "</a>\n\n"
+        "После успешной оплаты вы получите первый урок и доступ "
+        "к остальным материалам курса."
     )
-
-    payment_message = await bot.send_message(
+    await bot.send_message(
         callback_query.from_user.id,
         text,
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
-    payment_service.start_payment_monitor(payment_id, callback_query.from_user.id, bot)
 
-
-@user_router.chat_join_request()
-async def approve_paid_user(join_request: ChatJoinRequest, bot: Bot):
-    if not payment_service.is_payment_channel(join_request.chat.id):
+@user_router.callback_query(F.data.startswith("course_lesson:"))
+async def open_course_lesson(callback: CallbackQuery, bot: Bot):
+    await callback.answer()
+    try:
+        number = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
         return
-    await payment_service.approve_join_request(join_request, bot)
+    await send_lesson(bot, callback.from_user.id, number)
+
+
+@user_router.callback_query(F.data == "course_resume")
+async def course_resume(callback: CallbackQuery, bot: Bot):
+    await callback.answer()
+    await resume_course(bot, callback.from_user.id)
+
+
+@user_router.message(Command("lessons"))
+async def course_command(message: Message, bot: Bot):
+    await resume_course(bot, message.from_user.id)

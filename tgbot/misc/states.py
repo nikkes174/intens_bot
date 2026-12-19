@@ -6,3 +6,7 @@ class City(StatesGroup):
 
 class Toy(StatesGroup):
     choice = State()
+
+
+class AdminLessonStates(StatesGroup):
+    waiting_materials = State()

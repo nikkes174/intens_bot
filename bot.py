@@ -1,27 +1,49 @@
 import asyncio
+import inspect
 import logging
 import betterlogging as bl
 
-from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    MenuButtonCommands,
+)
 from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
+
+try:
+    from aiogram.client.default import DefaultBotProperties
+except ImportError:  # aiogram 3.1 exposes defaults directly on Bot.
+    DefaultBotProperties = None
 
 from tgbot.config import load_config, Config
 from tgbot.db.db import init_db
-from tgbot.handlers import user_router
+from tgbot.handlers.admin import admin_router
+from tgbot.handlers.user import user_router
 from tgbot.middlewares.config import ConfigMiddleware
-
+from tgbot.services.payment import payment_service
 
 
 async def on_startup(bot: Bot, admin_ids: list[int]):
-
     commands = [
-        BotCommand(command="start", description="Перезапуск бота"),
-
-
+        BotCommand(command="start", description="Главное меню"),
+        BotCommand(command="lessons", description="Мои уроки"),
     ]
     await bot.set_my_commands(commands, scope=BotCommandScopeDefault())
+
+    for admin_id in admin_ids:
+        try:
+            await bot.set_my_commands(
+                [
+                    *commands,
+                    BotCommand(command="admin", description="Управление курсом"),
+                ],
+                scope=BotCommandScopeChat(chat_id=admin_id),
+            )
+        except Exception:
+            logging.exception("Failed to configure admin commands")
+
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
 
@@ -51,15 +73,37 @@ async def main():
     setup_logging()
     config = load_config(".env")
     storage = MemoryStorage()
-    bot = Bot(token=config.tg_bot.token, default=DefaultBotProperties(parse_mode='HTML'))
-    dp = Dispatcher(storage=storage)
+    bot_kwargs = {"token": config.tg_bot.token}
+    if DefaultBotProperties is not None and "default" in inspect.signature(Bot).parameters:
+        bot_kwargs["default"] = DefaultBotProperties(parse_mode="HTML")
+    else:
+        bot_kwargs["parse_mode"] = "HTML"
+    bot = Bot(**bot_kwargs)
+    dp = Dispatcher(
+        storage=storage,
+        events_isolation=SimpleEventIsolation(),
+    )
 
+    dp.include_router(admin_router)
     dp.include_router(user_router)
     register_global_middlewares(dp, config)
 
     await init_db()
     await on_startup(bot, config.tg_bot.admin_ids)
-    await dp.start_polling(bot)
+    await payment_service.recover_pending_payments(bot)
+    recovery_task = asyncio.create_task(payment_service.recovery_loop(bot))
+
+    try:
+        await dp.start_polling(bot, close_bot_session=False)
+    finally:
+        recovery_task.cancel()
+        await asyncio.gather(recovery_task, return_exceptions=True)
+
+        tasks = list(payment_service._tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await bot.session.close()
 
 
 if __name__ == "__main__":

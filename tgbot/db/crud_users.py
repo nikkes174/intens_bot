@@ -4,7 +4,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tgbot.db.models import UserModel
+from tgbot.db.models import LessonDeliveryModel, UserModel
 
 
 class UserCrud:
@@ -43,6 +43,8 @@ class UserCrud:
         self, user_id: int, user_name: Optional[str], payment_id: str
     ) -> UserModel:
         user = await self.get_user(user_id)
+        if user is not None and user.payment_ok:
+            raise ValueError("Course already purchased")
         if user is None:
             user = UserModel(
                 user_id=user_id,
@@ -65,7 +67,34 @@ class UserCrud:
         if user is None or user.payment_id != payment_id:
             return False
 
+        already_paid = user.payment_ok
         user.payment_ok = True
+        delivery = await self.session.get(
+            LessonDeliveryModel,
+            (user_id, 1),
+        )
+        if delivery is None:
+            self.session.add(
+                LessonDeliveryModel(
+                    user_id=user_id,
+                    lesson_number=1,
+                    materials=[],
+                    next_item=0,
+                    finished=False,
+                    auto_pending=True,
+                )
+            )
+        elif not delivery.finished:
+            delivery.auto_pending = True
+
+        await self.session.commit()
+        return not already_paid
+
+    async def clear_canceled_payment(self, user_id: int, payment_id: str) -> bool:
+        user = await self.get_user(user_id)
+        if user is None or user.payment_ok or user.payment_id != payment_id:
+            return False
+        user.payment_id = None
         await self.session.commit()
         return True
 

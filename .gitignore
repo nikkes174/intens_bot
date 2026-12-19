@@ -48,6 +48,10 @@ loylyty/
 .codex
 loyalty/
 tests
+!tests/
+!tests/test_lesson_admin.py
+!tests/test_lesson_delivery.py
+!tests/test_course_payment.py
 enty_log.txt
 test_cancel.py
 get_project_front.py

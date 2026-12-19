@@ -29,11 +29,59 @@ def to_back():
     return builder.as_markup()
 
 
-def to_access():
+def admin_lessons_keyboard(lessons):
+    builder = InlineKeyboardBuilder()
+    published = {
+        lesson.number
+        for lesson in lessons
+        if lesson.is_published and lesson.materials
+    }
+    for number in range(1, 7):
+        status = "✅" if number in published else "⚪"
+        builder.button(
+            text=f"{status} Урок №{number}",
+            callback_data=f"admin_lesson:{number}",
+        )
+    builder.adjust(2)
+    return builder.as_markup()
+
+
+def admin_lesson_keyboard(number):
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="🔒 Войти в закрытый канал",
-        url="https://t.me/+-E8hgZJHuaQ1NzVi"
+        text="📂 Загрузить материалы",
+        callback_data=f"admin_upload:{number}",
     )
-    builder.adjust(1, 1)
+    builder.button(
+        text="👁 Просмотреть урок",
+        callback_data=f"admin_preview:{number}",
+    )
+    builder.button(text="◀️ Назад", callback_data="admin_lessons")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def admin_upload_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="💾 Сохранить урок", callback_data="admin_save_lesson")
+    builder.button(text="❌ Отменить", callback_data="admin_cancel_upload")
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def next_lesson_keyboard(number):
+    builder = InlineKeyboardBuilder()
+    if number < 6:
+        builder.button(
+            text=f"Следующий урок → №{number + 1}",
+            callback_data=f"course_lesson:{number + 1}",
+        )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def resume_course_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📚 Продолжить обучение", callback_data="course_resume")
+    builder.adjust(1)
     return builder.as_markup()
