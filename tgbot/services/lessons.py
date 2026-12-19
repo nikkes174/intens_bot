@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 
 from aiogram import Bot
@@ -13,7 +14,7 @@ from aiogram.exceptions import (
 )
 from sqlalchemy import select
 
-from tgbot.db.crud_lessons import LessonCrud
+from tgbot.db.crud_lessons import LessonCrud, _repair_identity
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
 from tgbot.db.models import LessonDeliveryModel
@@ -40,6 +41,31 @@ async def _send_material_with_retries(bot: Bot, user_id: int, material: dict):
             await asyncio.sleep(min(2 ** attempt, 8))
 
 
+async def _send_navigation_with_retries(bot: Bot, user_id: int, number: int):
+    for attempt in range(MAX_SEND_ATTEMPTS):
+        try:
+            if number < 6:
+                return await bot.send_message(
+                    user_id,
+                    f"Урок №{number} открыт.\n\n"
+                    "Когда будете готовы, переходите к следующему уроку.",
+                    reply_markup=next_lesson_keyboard(number),
+                )
+            return await bot.send_message(
+                user_id,
+                "🎉 <b>Курс завершён!</b>\n\n"
+                "Вы получили все 6 уроков. Спасибо за участие!",
+            )
+        except TelegramRetryAfter as error:
+            if attempt + 1 >= MAX_SEND_ATTEMPTS:
+                raise
+            await asyncio.sleep(max(0, float(error.retry_after)))
+        except TelegramNetworkError:
+            if attempt + 1 >= MAX_SEND_ATTEMPTS:
+                raise
+            await asyncio.sleep(min(2 ** attempt, 8))
+
+
 async def _notify_material_issue_once(
     bot: Bot,
     delivery: LessonDeliveryModel,
@@ -50,17 +76,16 @@ async def _notify_material_issue_once(
 ) -> None:
     items = [dict(item) for item in delivery.materials]
     if item_index is not None and 0 <= item_index < len(items):
-        already_notified = bool(items[item_index].get("_admin_notified"))
-        items[item_index]["_admin_notified"] = True
-        delivery.materials = items
+        notice_index = item_index
     else:
-        already_notified = bool(delivery.materials and delivery.materials[-1].get("_admin_notified"))
-        if delivery.materials:
-            items[-1]["_admin_notified"] = True
-            delivery.materials = items
+        notice_index = len(items) - 1 if items else None
+    already_notified = bool(
+        notice_index is not None
+        and items[notice_index].get("_admin_notified")
+    )
 
     if not already_notified:
-        await notify_admins(
+        delivered = await notify_admins(
             bot,
             "⚠️ Не удалось доставить материал курса.\n"
             f"Пользователь: {user_id}\n"
@@ -70,6 +95,33 @@ async def _notify_material_issue_once(
             "Проверьте урок в /admin. После замены материала пользователь "
             "сможет продолжить с того же места.",
         )
+        if delivered and notice_index is not None:
+            items[notice_index]["_admin_notified"] = True
+            delivery.materials = items
+
+
+async def _notify_repair_ambiguity_once(
+    bot: Bot,
+    delivery: LessonDeliveryModel,
+    item_index: int,
+) -> None:
+    items = [dict(item) for item in delivery.materials]
+    item = items[item_index]
+    if item.get("_repair_notice_sent"):
+        return
+    delivered = await notify_admins(
+        bot,
+        "⚠️ Не удалось безопасно обновить материал в снимке урока.\n"
+        f"Пользователь: {delivery.user_id}\n"
+        f"Урок: {delivery.lesson_number}\n"
+        f"Элемент: {item_index}\n"
+        "Исправленный материал нельзя однозначно сопоставить с "
+        "повреждённым. Автоматическая доставка остановлена; уже "
+        "отправленные материалы и прогресс сохранены.",
+    )
+    if delivered:
+        item["_repair_notice_sent"] = True
+        delivery.materials = items
 
 
 async def _record_send_failure(
@@ -96,6 +148,7 @@ async def _record_send_failure(
         if item_index is not None:
             items = [dict(item) for item in delivery.materials]
             items[item_index]["_needs_repair"] = True
+            items[item_index].pop("_repair_unmatched", None)
             delivery.materials = items
         await _notify_material_issue_once(
             bot,
@@ -107,6 +160,17 @@ async def _record_send_failure(
         )
     else:
         delivery.auto_pending = True
+        retry_after = getattr(error, "retry_after", None)
+        if retry_after is not None:
+            items = [dict(item) for item in delivery.materials]
+            retry_index = item_index
+            if retry_index is None and items:
+                retry_index = min(delivery.next_item, len(items) - 1)
+            if retry_index is not None and 0 <= retry_index < len(items):
+                items[retry_index]["_retry_after_until"] = (
+                    time.time() + max(0, float(retry_after))
+                )
+                delivery.materials = items
 
     await session.commit()
     logging.error(
@@ -119,23 +183,50 @@ async def _record_send_failure(
 
 
 async def _repair_flagged_snapshot_item(
+    bot: Bot,
     session,
     delivery: LessonDeliveryModel,
     published_materials: list,
     item_index: int,
-) -> dict:
+) -> dict | None:
     items = [dict(item) for item in delivery.materials]
     item = items[item_index]
     if not item.get("_needs_repair"):
         return item
 
-    source_index = item_index - 1  # item 0 is the lesson heading.
-    if source_index < 0 or source_index >= len(published_materials):
-        return item
+    if item.get("_repair_unmatched"):
+        await _notify_repair_ambiguity_once(
+            bot,
+            delivery,
+            item_index,
+        )
+        await session.commit()
+        return None
 
-    corrected = dict(published_materials[source_index])
+    identity = _repair_identity(item)
+    candidates = [
+        material
+        for material in published_materials
+        if identity is not None and _repair_identity(material) == identity
+    ]
+    if (
+        len(candidates) != 1
+        or not candidates[0].get("file_id")
+        or candidates[0].get("file_id") == item.get("file_id")
+    ):
+        item["_repair_unmatched"] = True
+        delivery.materials = items
+        delivery.auto_pending = False
+        await session.commit()
+        await _notify_repair_ambiguity_once(bot, delivery, item_index)
+        await session.commit()
+        return None
+
+    corrected = dict(candidates[0])
     if item.get("_admin_notified"):
         corrected["_admin_notified"] = True
+    corrected.pop("_needs_repair", None)
+    corrected.pop("_repair_unmatched", None)
     items[item_index] = corrected
     delivery.materials = items
     delivery.auto_pending = True
@@ -221,17 +312,32 @@ async def send_lesson(
                     )
                 return True
 
+            retry_item_index = (
+                delivery.next_item
+                if delivery.next_item < len(delivery.materials)
+                else len(delivery.materials) - 1
+            )
+            if retry_item_index >= 0:
+                retry_until = delivery.materials[retry_item_index].get(
+                    "_retry_after_until", 0
+                )
+                if retry_until and time.time() < float(retry_until):
+                    return False
+
             delivery.auto_pending = True
             await session.commit()
 
             while delivery.next_item < len(delivery.materials):
                 item_index = delivery.next_item
                 material = await _repair_flagged_snapshot_item(
+                    bot,
                     session,
                     delivery,
                     list(lesson.materials) if lesson else [],
                     item_index,
                 )
+                if material is None:
+                    return False
                 try:
                     await _send_material_with_retries(bot, user_id, material)
                 except Exception as error:
@@ -248,25 +354,20 @@ async def send_lesson(
 
                 delivery.next_item += 1
                 items = [dict(item) for item in delivery.materials]
-                for internal_key in ("_needs_repair", "_admin_notified", "_delivery_blocked"):
+                for internal_key in (
+                    "_needs_repair",
+                    "_admin_notified",
+                    "_delivery_blocked",
+                    "_repair_unmatched",
+                    "_repair_notice_sent",
+                    "_retry_after_until",
+                ):
                     items[item_index].pop(internal_key, None)
                 delivery.materials = items
                 await session.commit()
 
             try:
-                if number < 6:
-                    await bot.send_message(
-                        user_id,
-                        f"Урок №{number} открыт.\n\n"
-                        "Когда будете готовы, переходите к следующему уроку.",
-                        reply_markup=next_lesson_keyboard(number),
-                    )
-                else:
-                    await bot.send_message(
-                        user_id,
-                        "🎉 <b>Курс завершён!</b>\n\n"
-                        "Вы получили все 6 уроков. Спасибо за участие!",
-                    )
+                await _send_navigation_with_retries(bot, user_id, number)
             except Exception as error:
                 await _record_send_failure(
                     session,
@@ -278,6 +379,12 @@ async def send_lesson(
                     error,
                 )
                 raise
+
+            navigation_retry_index = len(delivery.materials) - 1
+            if navigation_retry_index >= 0:
+                items = [dict(item) for item in delivery.materials]
+                items[navigation_retry_index].pop("_retry_after_until", None)
+                delivery.materials = items
 
             delivery.finished = True
             delivery.auto_pending = False

@@ -25,6 +25,7 @@ except ModuleNotFoundError:
     sys.modules["yookassa"] = yookassa_stub
 
 from tgbot.config import Config, Miscellaneous, TgBot
+from bot import on_startup
 from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.db import AsyncSessionLocal, init_db
 from tgbot.db.models import (
@@ -43,6 +44,9 @@ from tgbot.handlers.admin import (
     _matches_upload_session,
     _save_upload_after_album_settles,
     ordered_upload_materials,
+    save_lesson,
+    upload_material,
+    upload_save_tasks,
 )
 
 
@@ -188,6 +192,15 @@ class LessonAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await _is_not_service_command(SimpleNamespace(text=None)))
         self.assertTrue(await _is_not_service_command(SimpleNamespace(text="lesson text")))
 
+    async def test_manual_payment_confirmation_command_is_not_registered(self):
+        from tgbot.handlers import admin as admin_handlers
+
+        self.assertFalse(hasattr(admin_handlers, "confirm_legacy_payment"))
+        bot = AsyncMock()
+        await on_startup(bot, [123])
+        admin_commands = bot.set_my_commands.await_args_list[1].args[0]
+        self.assertNotIn("confirm_payment", [item.command for item in admin_commands])
+
     async def test_album_is_waited_out_and_materials_are_sorted_by_message_id(self):
         class FakeState:
             def __init__(self):
@@ -253,6 +266,137 @@ class LessonAdminTests(unittest.IsolatedAsyncioTestCase):
             ),
             [{"text": "a"}, {"text": "b"}],
         )
+
+    async def test_album_timeout_keeps_upload_and_does_not_publish_partial_lesson(self):
+        class FakeState:
+            def __init__(self):
+                self.data = {
+                    "lesson_number": 1,
+                    "upload_id": "upload-timeout",
+                    "materials": [
+                        {"type": "text", "text": "partial", "_source_message_id": 4}
+                    ],
+                    "media_group_last_seen": {"album": time.monotonic()},
+                }
+                self.current_state = AdminLessonStates.waiting_materials.state
+
+            async def get_data(self):
+                return self.data
+
+            async def get_state(self):
+                return self.current_state
+
+            async def clear(self):
+                self.current_state = None
+                self.data = {}
+
+        state = FakeState()
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=711),
+            message=SimpleNamespace(
+                answer=AsyncMock(),
+                edit_reply_markup=AsyncMock(),
+            ),
+        )
+        with patch("tgbot.handlers.admin.ALBUM_QUIET_SECONDS", 10), patch(
+            "tgbot.handlers.admin.ALBUM_MAX_WAIT_SECONDS", 0.01
+        ):
+            await _save_upload_after_album_settles(
+                callback, state, 1, "upload-timeout"
+            )
+
+        self.assertEqual(
+            state.data["materials"],
+            [{"type": "text", "text": "partial", "_source_message_id": 4}],
+        )
+        self.assertEqual(
+            await state.get_state(), AdminLessonStates.waiting_materials.state
+        )
+        self.assertIn("обработка материалов ещё не завершена", callback.message.answer.await_args.args[0].lower())
+        async with AsyncSessionLocal() as session:
+            self.assertIsNone(await LessonCrud(session).get_lesson(1))
+
+    async def test_upload_deduplicates_same_telegram_message_id(self):
+        class FakeState:
+            def __init__(self):
+                self.data = {
+                    "lesson_number": 1,
+                    "upload_id": "upload-dedup",
+                    "materials": [],
+                    "media_group_last_seen": {},
+                }
+
+            async def get_state(self):
+                return AdminLessonStates.waiting_materials.state
+
+            async def get_data(self):
+                return self.data
+
+            async def update_data(self, **updates):
+                self.data.update(updates)
+
+        state = FakeState()
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=712),
+            message_id=44,
+            media_group_id="album-44",
+            text="one message",
+            entities=[],
+            caption=None,
+            caption_entities=[],
+            answer=AsyncMock(),
+        )
+        await upload_material(message, state)
+        await upload_material(message, state)
+        self.assertEqual(len(state.data["materials"]), 1)
+        self.assertEqual(state.data["materials"][0]["_source_message_id"], 44)
+
+    async def test_repeated_save_click_starts_only_one_background_task(self):
+        class FakeState:
+            data = {
+                "lesson_number": 1,
+                "upload_id": "upload-save-once",
+                "materials": [{"type": "text", "text": "lesson"}],
+            }
+
+            async def get_data(self):
+                return self.data
+
+            async def get_state(self):
+                return AdminLessonStates.waiting_materials.state
+
+        state = FakeState()
+        release = asyncio.Event()
+
+        async def wait_for_release(*args):
+            await release.wait()
+
+        def callback():
+            return SimpleNamespace(
+                data="admin_save_lesson:1:upload-save-once",
+                from_user=SimpleNamespace(id=713),
+                answer=AsyncMock(),
+                message=SimpleNamespace(
+                    answer=AsyncMock(),
+                    edit_reply_markup=AsyncMock(),
+                ),
+            )
+
+        first, second = callback(), callback()
+        with patch(
+            "tgbot.handlers.admin._save_upload_after_album_settles",
+            side_effect=wait_for_release,
+        ):
+            await save_lesson(first, state)
+            task = upload_save_tasks["upload-save-once"]
+            await save_lesson(second, state)
+            self.assertTrue(second.answer.await_args.kwargs["show_alert"])
+            self.assertIs(upload_save_tasks["upload-save-once"], task)
+            release.set()
+            await task
+            await asyncio.sleep(0)
+
+        self.assertNotIn("upload-save-once", upload_save_tasks)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,40 @@ from sqlalchemy import select
 from tgbot.db.models import LessonModel, LessonDeliveryModel
 
 
+def _repair_identity(material: dict):
+    if material.get("type") not in {
+        "document",
+        "video",
+        "photo",
+        "audio",
+        "voice",
+        "animation",
+        "video_note",
+    }:
+        return None
+    return (
+        material.get("type"),
+        material.get("caption") or "",
+        material.get("caption_entities") or [],
+    )
+
+
+def _has_unique_replacement(snapshot_material: dict, published_materials: list) -> bool:
+    identity = _repair_identity(snapshot_material)
+    if identity is None:
+        return False
+    candidates = [
+        item
+        for item in published_materials
+        if _repair_identity(item) == identity
+    ]
+    return (
+        len(candidates) == 1
+        and candidates[0].get("file_id")
+        and candidates[0].get("file_id") != snapshot_material.get("file_id")
+    )
+
+
 class LessonCrud:
     def __init__(self, session):
         self.session = session
@@ -40,7 +74,15 @@ class LessonCrud:
             if delivery.next_item >= len(delivery.materials):
                 continue
             failed_material = delivery.materials[delivery.next_item]
-            if failed_material.get("_needs_repair"):
+            if failed_material.get("_needs_repair") and _has_unique_replacement(
+                failed_material,
+                lesson.materials,
+            ):
+                updated_materials = [dict(item) for item in delivery.materials]
+                updated_materials[delivery.next_item].pop(
+                    "_repair_unmatched", None
+                )
+                delivery.materials = updated_materials
                 delivery.auto_pending = True
 
         await self.session.commit()

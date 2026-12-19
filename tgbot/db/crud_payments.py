@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from sqlalchemy import or_, select
+from datetime import date
+
+from sqlalchemy import or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tgbot.db.models import (
@@ -85,34 +88,77 @@ class PaymentCrud:
         attempt = await self.session.get(CoursePaymentModel, attempt_id)
         if attempt is None:
             raise ValueError("Payment attempt was not found")
-        attempt.payment_id = payment_id
-        attempt.confirmation_url = confirmation_url
-        attempt.status = status
-        attempt.review_required = review_required
 
         result = await self.session.execute(
-            select(UserModel).where(UserModel.user_id == attempt.user_id)
-        )
-        user = result.scalar_one_or_none()
-        if user is None:
-            from datetime import date
-
-            user = UserModel(
-                user_id=attempt.user_id,
-                user_name=username,
-                create_date=date.today(),
-                payment_id=payment_id,
-                payment_ok=False,
+            update(CoursePaymentModel)
+            .where(
+                CoursePaymentModel.id == attempt_id,
+                CoursePaymentModel.status.not_in(("succeeded", "canceled")),
+                or_(
+                    CoursePaymentModel.payment_id.is_(None),
+                    CoursePaymentModel.payment_id == payment_id,
+                ),
             )
-            self.session.add(user)
-        else:
-            if user.payment_ok:
-                raise ValueError("Course already purchased")
-            if username:
-                user.user_name = username
-            user.payment_id = payment_id
+            .values(
+                payment_id=payment_id,
+                confirmation_url=confirmation_url,
+                status=status,
+                review_required=review_required,
+            )
+        )
+        if result.rowcount != 1:
+            await self.session.rollback()
+            raise ValueError("Payment attempt is no longer current")
+
+        if attempt.payment_id not in (None, payment_id):
+            await self.session.rollback()
+            raise ValueError("Payment attempt is already bound")
+
+        user_result = await self.session.execute(
+            update(UserModel)
+            .where(
+                UserModel.user_id == attempt.user_id,
+                UserModel.payment_ok.is_(False),
+                or_(UserModel.payment_id.is_(None), UserModel.payment_id == payment_id),
+            )
+            .values(
+                payment_id=payment_id,
+                **({"user_name": username} if username else {}),
+            )
+        )
+        if user_result.rowcount == 0:
+            existing_user_result = await self.session.execute(
+                select(UserModel).where(UserModel.user_id == attempt.user_id)
+            )
+            if existing_user_result.scalar_one_or_none() is not None:
+                await self.session.rollback()
+                raise ValueError("A newer payment is already current for this user")
+            await self.session.execute(
+                sqlite_insert(UserModel)
+                .values(
+                    user_id=attempt.user_id,
+                    user_name=username,
+                    create_date=date.today(),
+                    payment_id=payment_id,
+                    payment_ok=False,
+                )
+                .on_conflict_do_nothing(index_elements=["user_id"])
+            )
+            retry_result = await self.session.execute(
+                update(UserModel)
+                .where(
+                    UserModel.user_id == attempt.user_id,
+                    UserModel.payment_ok.is_(False),
+                    or_(UserModel.payment_id.is_(None), UserModel.payment_id == payment_id),
+                )
+                .values(payment_id=payment_id)
+            )
+            if retry_result.rowcount != 1:
+                await self.session.rollback()
+                raise ValueError("A newer payment is already current for this user")
 
         await self.session.commit()
+        attempt = await self.session.get(CoursePaymentModel, attempt_id)
         await self.session.refresh(attempt)
         return attempt
 
@@ -145,11 +191,38 @@ class PaymentCrud:
         )
         return result.scalars().all()
 
-    async def mark_review_notified(self, payment_id: str) -> None:
-        attempt = await self.get_by_payment_id(payment_id)
-        if attempt is not None:
-            attempt.review_notified = True
-            await self.session.commit()
+    async def get_attempts_missing_admin_notice(self):
+        result = await self.session.execute(
+            select(CoursePaymentModel)
+            .where(
+                CoursePaymentModel.review_required.is_(True),
+                CoursePaymentModel.review_notified.is_(False),
+            )
+            .order_by(CoursePaymentModel.id)
+        )
+        return result.scalars().all()
+
+    async def get_attempts_to_reconcile(self):
+        result = await self.session.execute(
+            select(CoursePaymentModel)
+            .where(
+                CoursePaymentModel.review_required.is_(True),
+                CoursePaymentModel.payment_id.is_not(None),
+                CoursePaymentModel.status.in_(
+                    ("amount_mismatch", "unknown_status")
+                ),
+            )
+            .order_by(CoursePaymentModel.id)
+        )
+        return result.scalars().all()
+
+    async def get_legacy_reviews_missing_admin_notice(self):
+        result = await self.session.execute(
+            select(LegacyPaymentReviewModel)
+            .where(LegacyPaymentReviewModel.admin_notified.is_(False))
+            .order_by(LegacyPaymentReviewModel.created_at)
+        )
+        return result.scalars().all()
 
     async def record_legacy_review(
         self,
@@ -180,13 +253,7 @@ class PaymentCrud:
     async def get_legacy_review(self, payment_id: str):
         return await self.session.get(LegacyPaymentReviewModel, payment_id)
 
-    async def mark_legacy_admin_notified(self, payment_id: str) -> None:
-        review = await self.get_legacy_review(payment_id)
-        if review is not None:
-            review.admin_notified = True
-            await self.session.commit()
-
-    async def create_legacy_confirmed_payment(
+    async def create_legacy_historical_payment(
         self,
         user_id: int,
         payment_id: str,
@@ -199,7 +266,7 @@ class PaymentCrud:
             idempotency_key=idempotency_key,
             amount=expected_amount,
             currency="RUB",
-            status="succeeded",
+            status="pending",
             request_payload={},
         )
         self.session.add(attempt)

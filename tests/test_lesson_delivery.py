@@ -17,6 +17,7 @@ from tgbot.db.models import (
     UserModel,
 )
 from tgbot.services.lessons import send_lesson
+from tgbot.services.delivery_errors import notify_admins
 
 
 async def reset_database():
@@ -159,6 +160,23 @@ class LessonDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_republished_lesson_repairs_only_unsent_damaged_file(self):
         bot = AsyncMock()
+        async with AsyncSessionLocal() as session:
+            lesson = await LessonCrud(session).get_lesson(1)
+            lesson.materials = [
+                {
+                    "type": "document",
+                    "file_id": "first-file-id",
+                    "caption": "first handout",
+                    "caption_entities": [],
+                },
+                {
+                    "type": "document",
+                    "file_id": "broken-file-id",
+                    "caption": "lesson handout",
+                    "caption_entities": [],
+                }
+            ]
+            await session.commit()
         bad_file = TelegramBadRequest(
             method=SendMessage(chat_id=11, text="test"),
             message="wrong file identifier",
@@ -166,7 +184,7 @@ class LessonDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "tgbot.services.lessons.send_material",
             new_callable=AsyncMock,
-            side_effect=[None, bad_file, None],
+            side_effect=[None, None, bad_file, None],
         ) as send, patch(
             "tgbot.services.lessons.notify_admins",
             new_callable=AsyncMock,
@@ -175,24 +193,126 @@ class LessonDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await send_lesson(bot, 11, 1)
             async with AsyncSessionLocal() as session:
                 delivery = await LessonCrud(session).get_delivery(11, 1)
-                self.assertEqual(delivery.next_item, 1)
+                self.assertEqual(delivery.next_item, 2)
                 self.assertFalse(delivery.auto_pending)
-                self.assertTrue(delivery.materials[1]["_needs_repair"])
+                self.assertTrue(delivery.materials[2]["_needs_repair"])
                 await LessonCrud(session).publish_lesson(
                     1,
-                    [{"type": "document", "file_id": "fixed-file-id"}],
+                    [{
+                        "type": "document",
+                        "file_id": "fixed-file-id",
+                        "caption": "lesson handout",
+                        "caption_entities": [],
+                    }, {
+                        "type": "document",
+                        "file_id": "first-file-id",
+                        "caption": "first handout",
+                        "caption_entities": [],
+                    }],
                 )
                 delivery = await LessonCrud(session).get_delivery(11, 1)
                 self.assertTrue(delivery.auto_pending)
 
             self.assertTrue(await send_lesson(bot, 11, 1))
 
-        repaired_item = send.await_args_list[2].args[2]
+        repaired_item = send.await_args_list[3].args[2]
         self.assertEqual(repaired_item["file_id"], "fixed-file-id")
         async with AsyncSessionLocal() as session:
             delivery = await LessonCrud(session).get_delivery(11, 1)
             self.assertTrue(delivery.finished)
-            self.assertNotIn("_needs_repair", delivery.materials[1])
+            self.assertEqual(delivery.materials[1]["file_id"], "first-file-id")
+            self.assertEqual(delivery.materials[2]["file_id"], "fixed-file-id")
+            self.assertNotIn("_needs_repair", delivery.materials[2])
+
+    async def test_ambiguous_repair_does_not_send_wrong_file_or_reset_progress(self):
+        bot = AsyncMock()
+        async with AsyncSessionLocal() as session:
+            lesson = await LessonCrud(session).get_lesson(1)
+            lesson.materials = [
+                {
+                    "type": "document",
+                    "file_id": "broken-file-id",
+                    "caption": "same caption",
+                    "caption_entities": [],
+                }
+            ]
+            await session.commit()
+
+        bad_file = TelegramBadRequest(
+            method=SendMessage(chat_id=11, text="test"),
+            message="wrong file identifier",
+        )
+        with patch(
+            "tgbot.services.lessons.send_material",
+            new_callable=AsyncMock,
+            side_effect=[None, bad_file],
+        ) as send, patch(
+            "tgbot.services.lessons.notify_admins",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            with self.assertRaises(TelegramBadRequest):
+                await send_lesson(bot, 11, 1)
+            async with AsyncSessionLocal() as session:
+                await LessonCrud(session).publish_lesson(
+                    1,
+                    [
+                        {
+                            "type": "document",
+                            "file_id": "fixed-a",
+                            "caption": "same caption",
+                            "caption_entities": [],
+                        },
+                        {
+                            "type": "document",
+                            "file_id": "fixed-b",
+                            "caption": "same caption",
+                            "caption_entities": [],
+                        },
+                    ],
+                )
+
+            self.assertFalse(await send_lesson(bot, 11, 1))
+
+        self.assertEqual(send.await_count, 2)
+        async with AsyncSessionLocal() as session:
+            delivery = await LessonCrud(session).get_delivery(11, 1)
+            self.assertEqual(delivery.next_item, 1)
+            self.assertFalse(delivery.auto_pending)
+            self.assertTrue(delivery.materials[1]["_repair_unmatched"])
+
+    async def test_navigation_retry_after_waits_before_retrying_next_lesson_button(self):
+        bot = AsyncMock()
+        retry = TelegramRetryAfter(
+            method=SendMessage(chat_id=11, text="navigation"),
+            message="slow down",
+            retry_after=5,
+        )
+        bot.send_message.side_effect = [retry, None]
+        with patch(
+            "tgbot.services.lessons.send_material", new_callable=AsyncMock
+        ), patch(
+            "tgbot.services.lessons.asyncio.sleep", new_callable=AsyncMock
+        ) as sleep:
+            self.assertTrue(await send_lesson(bot, 11, 1))
+
+        sleep.assert_awaited_with(5.0)
+        self.assertEqual(bot.send_message.await_count, 2)
+
+    async def test_admin_notification_retries_transient_telegram_failure(self):
+        bot = AsyncMock()
+        bot.send_message.side_effect = [RuntimeError("temporary"), None]
+        with patch(
+            "tgbot.services.delivery_errors.configured_admin_ids",
+            return_value=[901],
+        ), patch(
+            "tgbot.services.delivery_errors.asyncio.sleep",
+            new_callable=AsyncMock,
+        ) as sleep:
+            self.assertTrue(await notify_admins(bot, "unique transient notice"))
+
+        self.assertEqual(bot.send_message.await_count, 2)
+        sleep.assert_awaited_once_with(1)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,6 @@ from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
 from tgbot.db.models import (
     CoursePaymentModel,
-    LegacyPaymentReviewModel,
     LessonDeliveryModel,
     UserModel,
 )
@@ -41,7 +40,7 @@ class CourseAlreadyPurchased(Exception):
 
 
 class PaymentNeedsReview(RuntimeError):
-    """Raised when an old or ambiguous payment needs an admin decision."""
+    """Raised when a payment needs safe reconciliation before course access."""
 
 
 class _CanceledPayment(Exception):
@@ -160,8 +159,9 @@ class PaymentService:
 
         attempt, provider_status = await self._submit_attempt(attempt.id, username)
         if provider_status == "succeeded":
-            await self._complete_succeeded(attempt, attempt.payment_id, None)
-            raise CourseAlreadyPurchased
+            await self._complete_succeeded_or_raise(
+                attempt, attempt.payment_id, self._active_bot
+            )
         if provider_status == "canceled":
             raise RuntimeError("YooKassa canceled the new payment attempt")
         if provider_status not in ACTIVE_PROVIDER_STATUSES:
@@ -198,8 +198,9 @@ class PaymentService:
                 attempt.id, username
             )
             if provider_status == "succeeded":
-                await self._complete_succeeded(attempt, attempt.payment_id, None)
-                raise CourseAlreadyPurchased
+                await self._complete_succeeded_or_raise(
+                    attempt, attempt.payment_id, self._active_bot
+                )
             if provider_status == "canceled":
                 raise _CanceledPayment
             if provider_status not in ACTIVE_PROVIDER_STATUSES:
@@ -234,8 +235,12 @@ class PaymentService:
             return attempt.payment_id, url or attempt.confirmation_url
 
         if status == "succeeded":
-            await self._complete_succeeded(attempt, attempt.payment_id, None, payment)
-            raise CourseAlreadyPurchased
+            await self._complete_succeeded_or_raise(
+                attempt,
+                attempt.payment_id,
+                self._active_bot,
+                payment,
+            )
 
         if status == "canceled":
             await self._cancel_attempt(attempt.user_id, attempt.payment_id)
@@ -246,6 +251,12 @@ class PaymentService:
             "unknown_status",
             f"YooKassa returned an unrecognized status: {status!r}.",
         )
+        if self._active_bot is not None and attempt.payment_id:
+            self.start_payment_monitor(
+                attempt.payment_id,
+                attempt.user_id,
+                self._active_bot,
+            )
         raise PaymentNeedsReview("Unknown YooKassa payment status")
 
     async def _reuse_legacy_payment(
@@ -255,11 +266,6 @@ class PaymentService:
     ) -> tuple[str, Optional[str]]:
         async with AsyncSessionLocal() as session:
             review = await PaymentCrud(session).get_legacy_review(payment_id)
-        if review and review.status not in ("canceled", "manually_confirmed"):
-            await self._notify_legacy_review(payment_id)
-            raise PaymentNeedsReview(
-                "Legacy payment has no saved expected amount and needs review"
-            )
 
         payment = await self._find_payment(payment_id)
         status = getattr(payment, "status", None)
@@ -267,12 +273,50 @@ class PaymentService:
             confirmation = getattr(payment, "confirmation", None)
             return payment_id, getattr(confirmation, "confirmation_url", None)
         if status == "succeeded":
+            historical_amount = (
+                review.expected_amount
+                if review is not None and review.status == "manually_confirmed"
+                else None
+            )
+            if historical_amount is not None:
+                expected_currency = review.currency or "RUB"
+                if not self._is_valid_succeeded_payment(
+                    payment,
+                    payment_id,
+                    user_id,
+                    Decimal(historical_amount),
+                    expected_currency,
+                ):
+                    await self._record_legacy_review(
+                        user_id, payment_id, "historical_amount_mismatch", payment
+                    )
+                    await self._notify_legacy_review(payment_id)
+                    if self._active_bot is not None:
+                        self.start_payment_monitor(
+                            payment_id, user_id, self._active_bot
+                        )
+                    raise PaymentNeedsReview(
+                        "Legacy payment did not match its saved historical amount"
+                    )
+                await self._complete_legacy_historical_payment(
+                    user_id, payment_id, Decimal(historical_amount), payment
+                )
+                async with AsyncSessionLocal() as session:
+                    paid = await UserCrud(session).has_successful_payment(user_id)
+                if paid:
+                    raise CourseAlreadyPurchased
+                raise PaymentNeedsReview("Legacy payment confirmation is still pending")
+
             await self._record_legacy_review(
-                user_id, payment_id, "awaiting_expected_amount", payment
+                user_id, payment_id, "historical_amount_unknown", payment
             )
             await self._notify_legacy_review(payment_id)
+            if self._active_bot is not None:
+                self.start_payment_monitor(
+                    payment_id, user_id, self._active_bot
+                )
             raise PaymentNeedsReview(
-                "Legacy payment requires an administrator to verify its expected amount"
+                "Legacy payment has no safely verifiable historical amount"
             )
         if status == "canceled":
             await self._record_legacy_review(user_id, payment_id, "canceled", payment)
@@ -281,6 +325,8 @@ class PaymentService:
 
         await self._record_legacy_review(user_id, payment_id, "unknown_status", payment)
         await self._notify_legacy_review(payment_id)
+        if self._active_bot is not None:
+            self.start_payment_monitor(payment_id, user_id, self._active_bot)
         raise PaymentNeedsReview("Unknown YooKassa payment status")
 
     async def _submit_attempt(
@@ -294,6 +340,10 @@ class PaymentService:
                 raise RuntimeError("Payment attempt was not found")
             if attempt.review_required:
                 raise PaymentNeedsReview("Payment attempt requires review")
+            if attempt.status != "creating" or attempt.payment_id is not None:
+                raise RuntimeError(
+                    "Payment creation is only valid for an unbound creating attempt"
+                )
             if self._attempt_expired(attempt):
                 raise PaymentNeedsReview("Payment idempotency key has expired")
             payload = dict(attempt.request_payload)
@@ -326,6 +376,12 @@ class PaymentService:
 
         if stored_status == "unknown_status":
             await self._notify_attempt_review(attempt.id)
+            if self._active_bot is not None and attempt.payment_id:
+                self.start_payment_monitor(
+                    attempt.payment_id,
+                    attempt.user_id,
+                    self._active_bot,
+                )
             raise PaymentNeedsReview("Unknown YooKassa payment status")
         if provider_status == "canceled":
             await self._cancel_attempt(attempt.user_id, attempt.payment_id)
@@ -389,21 +445,6 @@ class PaymentService:
 
         task.add_done_callback(remove_finished)
 
-    def start_payment_monitor(
-        self,
-        payment_id: str,
-        user_id: int,
-        bot: Bot,
-        expected_amount: Decimal | None = None,
-    ) -> None:
-        # expected_amount is accepted for compatibility; durable attempts are
-        # always checked against CoursePaymentModel.amount.
-        self._start_task(
-            payment_id,
-            self._wait_for_payment(payment_id, user_id, bot),
-            f"payment-monitor-{payment_id}",
-        )
-
     async def _complete_succeeded(
         self,
         attempt: CoursePaymentModel,
@@ -419,17 +460,25 @@ class PaymentService:
             Decimal(attempt.amount),
             attempt.currency,
         ):
-            await self._require_attempt_review(
-                attempt.id,
-                "amount_mismatch",
-                "A succeeded payment did not match its saved amount/currency "
-                f"(payment_id={payment_id}, expected={attempt.amount} {attempt.currency}, "
-                f"received={getattr(getattr(payment, 'amount', None), 'value', None)} "
-                f"{getattr(getattr(payment, 'amount', None), 'currency', None)}).",
-            )
+            if not attempt.review_required:
+                await self._require_attempt_review(
+                    attempt.id,
+                    "amount_mismatch",
+                    "A succeeded payment did not match its saved amount/currency "
+                    f"(payment_id={payment_id}, expected={attempt.amount} {attempt.currency}, "
+                    f"received={getattr(getattr(payment, 'amount', None), 'value', None)} "
+                    f"{getattr(getattr(payment, 'amount', None), 'currency', None)}).",
+                )
             return False
 
         async with AsyncSessionLocal() as session:
+            await PaymentCrud(session).update_status(
+                payment_id,
+                "pending",
+                review_required=False,
+                commit=False,
+            )
+            await session.flush()
             newly_paid = await UserCrud(session).mark_payment_succeeded(
                 attempt.user_id,
                 payment_id,
@@ -438,6 +487,68 @@ class PaymentService:
         if newly_paid and bot is not None:
             await self._notify_and_deliver(attempt.user_id, bot)
         return newly_paid
+
+    async def _complete_succeeded_or_raise(
+        self,
+        attempt: CoursePaymentModel,
+        payment_id: str,
+        bot: Bot | None,
+        payment=None,
+    ) -> None:
+        try:
+            await self._complete_succeeded(attempt, payment_id, bot, payment)
+        except Exception as error:
+            logging.exception("Could not confirm payment %s", payment_id)
+            if bot is not None:
+                self.start_payment_monitor(payment_id, attempt.user_id, bot)
+            raise PaymentNeedsReview(
+                "Payment confirmation is still pending"
+            ) from error
+
+        async with AsyncSessionLocal() as session:
+            paid = await UserCrud(session).has_successful_payment(attempt.user_id)
+        if paid:
+            raise CourseAlreadyPurchased
+
+        async with AsyncSessionLocal() as session:
+            refreshed = await PaymentCrud(session).get_by_id(attempt.id)
+        if (
+            refreshed is not None
+            and (
+                not refreshed.review_required
+                or refreshed.status in ("amount_mismatch", "unknown_status")
+            )
+            and bot is not None
+        ):
+            self.start_payment_monitor(payment_id, attempt.user_id, bot)
+        raise PaymentNeedsReview("Payment was not confirmed; reconciliation continues")
+
+    async def _complete_legacy_historical_payment(
+        self,
+        user_id: int,
+        payment_id: str,
+        expected_amount: Decimal,
+        payment,
+    ) -> None:
+        async with AsyncSessionLocal() as session:
+            crud = PaymentCrud(session)
+            attempt = await crud.get_by_payment_id(payment_id)
+            if attempt is None:
+                attempt = await crud.create_legacy_historical_payment(
+                    user_id,
+                    payment_id,
+                    expected_amount,
+                    f"legacy-{uuid.uuid4().hex}",
+                )
+            newly_paid = await UserCrud(session).mark_payment_succeeded(
+                user_id,
+                payment_id,
+                commit=False,
+            )
+            await session.commit()
+
+        if newly_paid and self._active_bot is not None:
+            await self._notify_and_deliver(user_id, self._active_bot)
 
     async def _notify_and_deliver(self, user_id: int, bot: Bot) -> None:
         try:
@@ -458,68 +569,78 @@ class PaymentService:
         status: str,
         details: str,
     ) -> None:
-        if self._active_bot is None:
-            logging.error("Payment %s requires review: %s", attempt_id, details)
-            async with AsyncSessionLocal() as session:
-                attempt = await PaymentCrud(session).get_by_id(attempt_id)
-                if attempt is not None:
-                    attempt.status = status
-                    attempt.review_required = True
-                    await session.commit()
-            return
+        logging.error("Payment %s requires review: %s", attempt_id, details)
         async with AsyncSessionLocal() as session:
             attempt = await PaymentCrud(session).get_by_id(attempt_id)
             if attempt is None:
                 return
+            attempt.status = status
+            attempt.review_required = True
             payment_id = attempt.payment_id or attempt.idempotency_key
-            async with self._notification_locks[payment_id]:
-                # Reload inside the notification lock so only one worker sends.
+            user_id = attempt.user_id
+            should_notify = not attempt.review_notified
+            await session.commit()
+
+        if not should_notify or self._active_bot is None:
+            return
+
+        async with self._notification_locks[payment_id]:
+            async with AsyncSessionLocal() as session:
                 attempt = await PaymentCrud(session).get_by_id(attempt_id)
-                if attempt is None:
+                if attempt is None or attempt.review_notified:
                     return
-                attempt.status = status
-                attempt.review_required = True
-                should_notify = not attempt.review_notified
-                await session.commit()
-                if should_notify:
-                    await notify_admins(
-                        self._active_bot,
-                        "⚠️ Требуется сверка платежа курса.\n"
-                        f"Пользователь: {attempt.user_id}\n"
-                        f"ID платежа: {attempt.payment_id or 'не получен'}\n"
-                        f"Причина: {details}\n"
-                        "Новый платёж заблокирован до проверки.",
-                    )
-                    attempt.review_notified = True
-                    await session.commit()
+                text = (
+                    "⚠️ Требуется сверка платежа курса.\n"
+                    f"Пользователь: {user_id}\n"
+                    f"ID платежа: {attempt.payment_id or 'не получен'}\n"
+                    f"Причина: {details}\n"
+                    "Не создавайте повторный платёж до сверки в кабинете "
+                    "ЮKassa или с технической поддержкой."
+                )
+            delivered = await notify_admins(self._active_bot, text)
+            if delivered:
+                async with AsyncSessionLocal() as session:
+                    attempt = await PaymentCrud(session).get_by_id(attempt_id)
+                    if attempt is not None:
+                        attempt.review_notified = True
+                        await session.commit()
 
     async def _notify_attempt_review(self, attempt_id: int) -> None:
         if self._active_bot is None:
             return
         async with AsyncSessionLocal() as session:
             attempt = await PaymentCrud(session).get_by_id(attempt_id)
-            if attempt is None or attempt.review_notified:
+            if attempt is None:
                 return
             payment_id = attempt.payment_id or attempt.idempotency_key
-            async with self._notification_locks[payment_id]:
+        async with self._notification_locks[payment_id]:
+            async with AsyncSessionLocal() as session:
                 attempt = await PaymentCrud(session).get_by_id(attempt_id)
                 if attempt is None or attempt.review_notified:
                     return
-                await notify_admins(
-                    self._active_bot,
+                text = (
                     "⚠️ Требуется сверка платежа курса.\n"
                     f"Пользователь: {attempt.user_id}\n"
                     f"ID платежа: {attempt.payment_id or 'не получен'}\n"
                     f"Статус: {attempt.status}\n"
-                    "Новый платёж заблокирован до проверки.",
+                    "Не создавайте повторный платёж до сверки в кабинете "
+                    "ЮKassa или с технической поддержкой."
                 )
-                attempt.review_notified = True
-                await session.commit()
+            delivered = await notify_admins(self._active_bot, text)
+            if delivered:
+                async with AsyncSessionLocal() as session:
+                    attempt = await PaymentCrud(session).get_by_id(attempt_id)
+                    if attempt is not None:
+                        attempt.review_notified = True
+                        await session.commit()
 
     async def _cancel_attempt(self, user_id: int, payment_id: str) -> None:
         async with AsyncSessionLocal() as session:
             await PaymentCrud(session).update_status(
-                payment_id, "canceled", commit=False
+                payment_id,
+                "canceled",
+                review_required=False,
+                commit=False,
             )
             await UserCrud(session).clear_canceled_payment(
                 user_id, payment_id, commit=False
@@ -570,18 +691,22 @@ class PaymentService:
                 review = await PaymentCrud(session).get_legacy_review(payment_id)
                 if review is None or review.admin_notified:
                     return
-                await notify_admins(
-                    self._active_bot,
-                    "⚠️ Старый платёж требует ручной сверки суммы.\n"
+                text = (
+                    "⚠️ Старый платёж не удалось безопасно подтвердить автоматически.\n"
                     f"Пользователь: {review.user_id}\n"
                     f"ID платежа: {review.payment_id}\n"
                     f"Сумма в ЮKassa: {review.observed_amount} {review.currency}\n"
-                    "Ожидаемая историческая сумма не сохранена. Сверьте её "
-                    "по учётным данным и подтвердите командой: "
-                    "/confirm_payment <payment_id> <expected_amount>.",
+                    "Достоверная историческая стоимость не найдена. Доступ "
+                    "не предоставлен; платёж можно сверить в кабинете ЮKassa "
+                    "или через техническую поддержку."
                 )
-                review.admin_notified = True
-                await session.commit()
+            delivered = await notify_admins(self._active_bot, text)
+            if delivered:
+                async with AsyncSessionLocal() as session:
+                    review = await PaymentCrud(session).get_legacy_review(payment_id)
+                    if review is not None:
+                        review.admin_notified = True
+                        await session.commit()
 
     async def _handle_legacy_status(
         self,
@@ -593,8 +718,32 @@ class PaymentService:
         if status in ACTIVE_PROVIDER_STATUSES:
             return status
         if status == "succeeded":
+            async with AsyncSessionLocal() as session:
+                review = await PaymentCrud(session).get_legacy_review(payment_id)
+            historical_amount = (
+                review.expected_amount
+                if review is not None and review.status == "manually_confirmed"
+                else None
+            )
+            if historical_amount is not None:
+                if not self._is_valid_succeeded_payment(
+                    payment,
+                    payment_id,
+                    user_id,
+                    Decimal(historical_amount),
+                    "RUB",
+                ):
+                    await self._record_legacy_review(
+                        user_id, payment_id, "historical_amount_mismatch", payment
+                    )
+                    await self._notify_legacy_review(payment_id)
+                    return "legacy_review"
+                await self._complete_legacy_historical_payment(
+                    user_id, payment_id, Decimal(historical_amount), payment
+                )
+                return "succeeded"
             await self._record_legacy_review(
-                user_id, payment_id, "awaiting_expected_amount", payment
+                user_id, payment_id, "historical_amount_unknown", payment
             )
             await self._notify_legacy_review(payment_id)
             return "legacy_review"
@@ -641,8 +790,11 @@ class PaymentService:
                 result = await self._handle_legacy_status(
                     user_id, payment_id, payment
                 )
-                if result in ("legacy_review", "canceled"):
-                    return
+                if result in ("legacy_review", "canceled", "succeeded"):
+                    if result in ("canceled", "succeeded"):
+                        return
+                    await asyncio.sleep(60)
+                    continue
                 await asyncio.sleep(PAYMENT_CHECK_INTERVAL)
                 continue
 
@@ -657,7 +809,11 @@ class PaymentService:
             status = getattr(payment, "status", None)
             if status in ACTIVE_PROVIDER_STATUSES:
                 async with AsyncSessionLocal() as session:
-                    await PaymentCrud(session).update_status(payment_id, status)
+                    await PaymentCrud(session).update_status(
+                        payment_id,
+                        status,
+                        review_required=False,
+                    )
                 await asyncio.sleep(PAYMENT_CHECK_INTERVAL)
                 continue
 
@@ -672,23 +828,34 @@ class PaymentService:
                     continue
                 if not newly_paid:
                     async with AsyncSessionLocal() as session:
+                        paid = await UserCrud(session).has_successful_payment(
+                            user_id
+                        )
                         refreshed = await PaymentCrud(session).get_by_payment_id(
                             payment_id
                         )
-                    if refreshed and refreshed.review_required:
+                    if paid:
                         return
+                    if refreshed and refreshed.review_required:
+                        if refreshed.status in ("amount_mismatch", "unknown_status"):
+                            await asyncio.sleep(60)
+                            continue
+                        return
+                    await asyncio.sleep(PAYMENT_CHECK_INTERVAL)
+                    continue
                 return
 
             if status == "canceled":
                 await self._cancel_attempt(user_id, payment_id)
                 return
 
-            await self._require_attempt_review(
-                attempt.id,
-                "unknown_status",
-                f"YooKassa returned an unrecognized status: {status!r}.",
-            )
-            return
+            if not attempt.review_required:
+                await self._require_attempt_review(
+                    attempt.id,
+                    "unknown_status",
+                    f"YooKassa returned an unrecognized status: {status!r}.",
+                )
+            await asyncio.sleep(60)
 
     async def _resume_creating_attempt(self, attempt_id: int, bot: Bot) -> None:
         async with AsyncSessionLocal() as session:
@@ -699,9 +866,35 @@ class PaymentService:
 
         async with self._payment_locks[user_id]:
             async with AsyncSessionLocal() as session:
-                attempt = await PaymentCrud(session).get_by_id(attempt_id)
-            if attempt is None or attempt.review_required:
+                crud = PaymentCrud(session)
+                attempt = await crud.get_by_id(attempt_id)
+                paid = await UserCrud(session).has_successful_payment(user_id)
+            if (
+                attempt is None
+                or attempt.review_required
+                or attempt.status != "creating"
+                or paid
+            ):
                 return
+
+            if attempt.payment_id:
+                try:
+                    payment = await self._find_payment(attempt.payment_id)
+                    await self._handle_attempt_status(attempt, payment, None)
+                except CourseAlreadyPurchased:
+                    return
+                except _CanceledPayment:
+                    return
+                except PaymentNeedsReview:
+                    return
+                except Exception:
+                    logging.exception(
+                        "Could not check provider payment for attempt %s", attempt_id
+                    )
+                    return
+                self.start_payment_monitor(attempt.payment_id, user_id, bot)
+                return
+
             if self._attempt_expired(attempt):
                 await self._require_attempt_review(
                     attempt.id,
@@ -720,7 +913,14 @@ class PaymentService:
                 return
 
         if provider_status == "succeeded":
-            await self._complete_succeeded(attempt, attempt.payment_id, bot)
+            try:
+                await self._complete_succeeded_or_raise(
+                    attempt, attempt.payment_id, bot
+                )
+            except CourseAlreadyPurchased:
+                return
+            except PaymentNeedsReview:
+                return
         elif provider_status in ACTIVE_PROVIDER_STATUSES and attempt.payment_id:
             self.start_payment_monitor(attempt.payment_id, user_id, bot)
 
@@ -729,6 +929,11 @@ class PaymentService:
         async with AsyncSessionLocal() as session:
             crud = PaymentCrud(session)
             attempts = await crud.get_pending_payments()
+            attempts_needing_notice = await crud.get_attempts_missing_admin_notice()
+            attempts_to_reconcile = await crud.get_attempts_to_reconcile()
+            legacy_reviews_needing_notice = (
+                await crud.get_legacy_reviews_missing_admin_notice()
+            )
             result = await session.execute(
                 select(UserModel).where(
                     UserModel.payment_ok.is_(False),
@@ -739,6 +944,17 @@ class PaymentService:
                 (item.payment_id, item.user_id)
                 for item in result.scalars()
             ]
+
+        for attempt in attempts_needing_notice:
+            await self._notify_attempt_review(attempt.id)
+        for review in legacy_reviews_needing_notice:
+            await self._notify_legacy_review(review.payment_id)
+        for attempt in attempts_to_reconcile:
+            self.start_payment_monitor(
+                attempt.payment_id,
+                attempt.user_id,
+                bot,
+            )
 
         attempt_payment_ids = {
             attempt.payment_id
@@ -774,71 +990,13 @@ class PaymentService:
                 if attempt.status in ACTIVE_PROVIDER_STATUSES:
                     self.start_payment_monitor(payment_id, user_id, bot)
                 continue
-            if review is not None:
+            if (
+                review is not None
+                and review.expected_amount is None
+                and review.status == "canceled"
+            ):
                 continue
             self.start_payment_monitor(payment_id, user_id, bot)
-
-    async def manually_confirm_legacy_payment(
-        self,
-        payment_id: str,
-        expected_amount: Decimal,
-        bot: Bot,
-    ) -> bool:
-        expected = self._parse_amount(expected_amount)
-        async with AsyncSessionLocal() as session:
-            user_result = await session.execute(
-                select(UserModel).where(UserModel.payment_id == payment_id)
-            )
-            user = user_result.scalar_one_or_none()
-            if user is None:
-                raise ValueError("No legacy user is associated with this payment")
-            user_id = user.user_id
-            if user.payment_ok:
-                raise CourseAlreadyPurchased
-            existing_attempt = await PaymentCrud(session).get_by_payment_id(payment_id)
-            if existing_attempt is not None:
-                raise ValueError("This payment already has a saved expected amount")
-
-        async with self._payment_locks[user_id]:
-            payment = await self._find_payment(payment_id)
-            if not self._is_valid_succeeded_payment(
-                payment, payment_id, user_id, expected, "RUB"
-            ):
-                await self._record_legacy_review(
-                    user_id, payment_id, "amount_mismatch", payment
-                )
-                async with AsyncSessionLocal() as session:
-                    review = await PaymentCrud(session).get_legacy_review(payment_id)
-                    if review:
-                        review.expected_amount = expected
-                        await session.commit()
-                await self._notify_legacy_review(payment_id)
-                return False
-
-            async with AsyncSessionLocal() as session:
-                crud = PaymentCrud(session)
-                review = await crud.get_legacy_review(payment_id)
-                await crud.create_legacy_confirmed_payment(
-                    user_id,
-                    payment_id,
-                    expected,
-                    f"legacy-{uuid.uuid4().hex}",
-                )
-                newly_paid = await UserCrud(session).mark_payment_succeeded(
-                    user_id,
-                    payment_id,
-                    commit=False,
-                )
-                if not newly_paid:
-                    await session.rollback()
-                    raise CourseAlreadyPurchased
-                if review:
-                    review.status = "manually_confirmed"
-                    review.expected_amount = expected
-                await session.commit()
-
-        await self._notify_and_deliver(user_id, bot)
-        return True
 
     async def recovery_loop(self, bot: Bot) -> None:
         while True:
@@ -865,8 +1023,33 @@ class PaymentService:
                     if next_retry > now:
                         continue
                     try:
-                        await send_lesson(bot, user_id, number)
-                        self._delivery_retry_state.pop(key, None)
+                        delivered = await send_lesson(bot, user_id, number)
+                        if delivered:
+                            self._delivery_retry_state.pop(key, None)
+                        else:
+                            count += 1
+                            delay = min(60 * (2 ** min(count - 1, 4)), 900)
+                            async with AsyncSessionLocal() as session:
+                                delivery = await session.get(
+                                    LessonDeliveryModel,
+                                    (user_id, number),
+                                )
+                                if delivery and delivery.materials:
+                                    retry_index = min(
+                                        delivery.next_item,
+                                        len(delivery.materials) - 1,
+                                    )
+                                    retry_until = delivery.materials[
+                                        retry_index
+                                    ].get("_retry_after_until", 0)
+                                    delay = max(
+                                        delay,
+                                        float(retry_until) - now.timestamp(),
+                                    )
+                            self._delivery_retry_state[key] = (
+                                count,
+                                now + timedelta(seconds=max(0, delay)),
+                            )
                     except Exception as error:
                         if count == 0:
                             await handle_delivery_error(bot, user_id, error)
@@ -880,6 +1063,9 @@ class PaymentService:
                             )
                         count += 1
                         delay = min(60 * (2 ** min(count - 1, 4)), 900)
+                        retry_after = getattr(error, "retry_after", None)
+                        if retry_after is not None:
+                            delay = max(delay, float(retry_after))
                         self._delivery_retry_state[key] = (
                             count,
                             now + timedelta(seconds=delay),

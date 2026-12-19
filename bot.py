@@ -38,10 +38,6 @@ async def on_startup(bot: Bot, admin_ids: list[int]):
                 [
                     *commands,
                     BotCommand(command="admin", description="Управление курсом"),
-                    BotCommand(
-                        command="confirm_payment",
-                        description="Сверить старый платёж",
-                    ),
                     BotCommand(command="cancel", description="Отменить загрузку"),
                 ],
                 scope=BotCommandScopeChat(chat_id=admin_id),
