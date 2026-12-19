@@ -14,7 +14,11 @@ from aiogram.exceptions import (
 )
 from sqlalchemy import select
 
-from tgbot.db.crud_lessons import LessonCrud, _repair_identity
+from tgbot.db.crud_lessons import (
+    LessonCrud,
+    _has_unique_replacement,
+    _repair_identity,
+)
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
 from tgbot.db.models import LessonDeliveryModel
@@ -210,9 +214,11 @@ async def _repair_flagged_snapshot_item(
         if identity is not None and _repair_identity(material) == identity
     ]
     if (
-        len(candidates) != 1
-        or not candidates[0].get("file_id")
-        or candidates[0].get("file_id") == item.get("file_id")
+        not _has_unique_replacement(
+            item,
+            published_materials,
+            delivery.materials,
+        )
     ):
         item["_repair_unmatched"] = True
         delivery.materials = items

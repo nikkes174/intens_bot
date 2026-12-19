@@ -14,16 +14,30 @@ def _repair_identity(material: dict):
         "video_note",
     }:
         return None
+    caption = material.get("caption")
+    if not isinstance(caption, str) or not caption.strip():
+        return None
     return (
         material.get("type"),
-        material.get("caption") or "",
+        caption,
         material.get("caption_entities") or [],
     )
 
 
-def _has_unique_replacement(snapshot_material: dict, published_materials: list) -> bool:
+def _has_unique_replacement(
+    snapshot_material: dict,
+    published_materials: list,
+    snapshot_materials: list | None = None,
+) -> bool:
     identity = _repair_identity(snapshot_material)
-    if identity is None:
+    if identity is None or snapshot_materials is None:
+        return False
+    source_matches = [
+        item
+        for item in snapshot_materials
+        if _repair_identity(item) == identity
+    ]
+    if len(source_matches) != 1:
         return False
     candidates = [
         item
@@ -77,6 +91,7 @@ class LessonCrud:
             if failed_material.get("_needs_repair") and _has_unique_replacement(
                 failed_material,
                 lesson.materials,
+                delivery.materials,
             ):
                 updated_materials = [dict(item) for item in delivery.materials]
                 updated_materials[delivery.next_item].pop(

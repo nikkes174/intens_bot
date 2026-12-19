@@ -75,6 +75,7 @@ class UserCrud:
         payment_id: str,
         *,
         commit: bool = True,
+        provider_confirmed: bool = False,
     ) -> bool:
         attempt_result = await self.session.execute(
             select(CoursePaymentModel).where(
@@ -82,13 +83,34 @@ class UserCrud:
             )
         )
         attempt = attempt_result.scalar_one_or_none()
-        if attempt is not None and (
-            attempt.user_id != user_id
-            or attempt.review_required
-            or attempt.status
-            not in ("creating", "pending", "waiting_for_capture", "succeeded")
-        ):
-            return False
+        previous_status = None
+        previous_review_required = None
+        if attempt is not None:
+            if (
+                attempt.user_id != user_id
+                or attempt.status in ("succeeded", "canceled")
+            ):
+                return False
+            if not provider_confirmed and (
+                attempt.review_required
+                or attempt.status
+                not in ("creating", "pending", "waiting_for_capture")
+            ):
+                return False
+
+            previous_status = attempt.status
+            previous_review_required = attempt.review_required
+            payment_result = await self.session.execute(
+                update(CoursePaymentModel)
+                .where(
+                    CoursePaymentModel.id == attempt.id,
+                    CoursePaymentModel.payment_id == payment_id,
+                    CoursePaymentModel.status.not_in(("succeeded", "canceled")),
+                )
+                .values(status="succeeded", review_required=False)
+            )
+            if payment_result.rowcount != 1:
+                return False
 
         result = await self.session.execute(
             update(UserModel)
@@ -100,43 +122,48 @@ class UserCrud:
             .values(payment_ok=True)
         )
         newly_paid = result.rowcount == 1
-        if newly_paid:
-            await self.session.execute(
-                update(CoursePaymentModel)
-                .where(
-                    CoursePaymentModel.payment_id == payment_id,
-                    CoursePaymentModel.user_id == user_id,
+        if not newly_paid:
+            if attempt is not None:
+                await self.session.execute(
+                    update(CoursePaymentModel)
+                    .where(
+                        CoursePaymentModel.id == attempt.id,
+                        CoursePaymentModel.status == "succeeded",
+                    )
+                    .values(
+                        status=previous_status,
+                        review_required=previous_review_required,
+                    )
                 )
-                .values(status="succeeded", review_required=False)
-            )
+            return False
 
-            await self.session.execute(
-                update(LessonDeliveryModel)
-                .where(
-                    LessonDeliveryModel.user_id == user_id,
-                    LessonDeliveryModel.lesson_number == 1,
-                    LessonDeliveryModel.finished.is_(False),
-                )
-                .values(auto_pending=True)
+        await self.session.execute(
+            update(LessonDeliveryModel)
+            .where(
+                LessonDeliveryModel.user_id == user_id,
+                LessonDeliveryModel.lesson_number == 1,
+                LessonDeliveryModel.finished.is_(False),
             )
-            await self.session.execute(
-                sqlite_insert(LessonDeliveryModel)
-                .values(
-                    user_id=user_id,
-                    lesson_number=1,
-                    materials=[],
-                    next_item=0,
-                    finished=False,
-                    auto_pending=True,
-                )
-                .on_conflict_do_nothing(
-                    index_elements=["user_id", "lesson_number"]
-                )
+            .values(auto_pending=True)
+        )
+        await self.session.execute(
+            sqlite_insert(LessonDeliveryModel)
+            .values(
+                user_id=user_id,
+                lesson_number=1,
+                materials=[],
+                next_item=0,
+                finished=False,
+                auto_pending=True,
             )
+            .on_conflict_do_nothing(
+                index_elements=["user_id", "lesson_number"]
+            )
+        )
 
         if commit:
             await self.session.commit()
-        return newly_paid
+        return True
 
     async def clear_canceled_payment(
         self,

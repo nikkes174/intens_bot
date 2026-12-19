@@ -11,11 +11,11 @@ from typing import Optional
 
 from aiogram import Bot
 from dotenv import load_dotenv
-from sqlalchemy import select
+from sqlalchemy import select, update
 from yookassa import Configuration, Payment
 
 from config import PAYMENT_AMOUNT
-from tgbot.db.crud_payments import PaymentCrud
+from tgbot.db.crud_payments import TERMINAL_STATUSES, PaymentCrud
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
 from tgbot.db.models import (
@@ -452,6 +452,17 @@ class PaymentService:
         bot: Bot | None,
         payment=None,
     ) -> bool:
+        async with AsyncSessionLocal() as session:
+            current_attempt = await PaymentCrud(session).get_by_id(attempt.id)
+            if (
+                current_attempt is None
+                or current_attempt.user_id != attempt.user_id
+                or current_attempt.payment_id != payment_id
+                or current_attempt.status in TERMINAL_STATUSES
+            ):
+                return False
+            attempt = current_attempt
+
         payment = payment or await self._find_payment(payment_id)
         if not self._is_valid_succeeded_payment(
             payment,
@@ -472,17 +483,21 @@ class PaymentService:
             return False
 
         async with AsyncSessionLocal() as session:
-            await PaymentCrud(session).update_status(
-                payment_id,
-                "pending",
-                review_required=False,
-                commit=False,
-            )
-            await session.flush()
+            current_attempt = await PaymentCrud(session).get_by_id(attempt.id)
+            if (
+                current_attempt is None
+                or current_attempt.user_id != attempt.user_id
+                or current_attempt.payment_id != payment_id
+                or current_attempt.status in TERMINAL_STATUSES
+            ):
+                return False
             newly_paid = await UserCrud(session).mark_payment_succeeded(
                 attempt.user_id,
                 payment_id,
+                commit=False,
+                provider_confirmed=True,
             )
+            await session.commit()
 
         if newly_paid and bot is not None:
             await self._notify_and_deliver(attempt.user_id, bot)
@@ -572,12 +587,21 @@ class PaymentService:
         logging.error("Payment %s requires review: %s", attempt_id, details)
         async with AsyncSessionLocal() as session:
             attempt = await PaymentCrud(session).get_by_id(attempt_id)
-            if attempt is None:
+            if attempt is None or attempt.status in TERMINAL_STATUSES:
                 return
-            attempt.status = status
-            attempt.review_required = True
             payment_id = attempt.payment_id or attempt.idempotency_key
             user_id = attempt.user_id
+            await session.execute(
+                update(CoursePaymentModel)
+                .where(
+                    CoursePaymentModel.id == attempt_id,
+                    CoursePaymentModel.status.not_in(TERMINAL_STATUSES),
+                )
+                .values(status=status, review_required=True)
+            )
+            await session.refresh(attempt)
+            if attempt.status in TERMINAL_STATUSES:
+                return
             should_notify = not attempt.review_notified
             await session.commit()
 
@@ -587,7 +611,11 @@ class PaymentService:
         async with self._notification_locks[payment_id]:
             async with AsyncSessionLocal() as session:
                 attempt = await PaymentCrud(session).get_by_id(attempt_id)
-                if attempt is None or attempt.review_notified:
+                if (
+                    attempt is None
+                    or attempt.review_notified
+                    or attempt.status in TERMINAL_STATUSES
+                ):
                     return
                 text = (
                     "⚠️ Требуется сверка платежа курса.\n"
@@ -600,10 +628,15 @@ class PaymentService:
             delivered = await notify_admins(self._active_bot, text)
             if delivered:
                 async with AsyncSessionLocal() as session:
-                    attempt = await PaymentCrud(session).get_by_id(attempt_id)
-                    if attempt is not None:
-                        attempt.review_notified = True
-                        await session.commit()
+                    await session.execute(
+                        update(CoursePaymentModel)
+                        .where(
+                            CoursePaymentModel.id == attempt_id,
+                            CoursePaymentModel.status.not_in(TERMINAL_STATUSES),
+                        )
+                        .values(review_notified=True)
+                    )
+                    await session.commit()
 
     async def _notify_attempt_review(self, attempt_id: int) -> None:
         if self._active_bot is None:

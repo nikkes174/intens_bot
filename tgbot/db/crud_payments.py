@@ -14,8 +14,8 @@ from tgbot.db.models import (
     UserModel,
 )
 
-
 ACTIVE_STATUSES = ("creating", "pending", "waiting_for_capture")
+TERMINAL_STATUSES = ("succeeded", "canceled")
 
 
 class PaymentCrud:
@@ -173,11 +173,22 @@ class PaymentCrud:
         attempt = await self.get_by_payment_id(payment_id)
         if attempt is None:
             return None
-        attempt.status = status
+
+        values = {"status": status}
         if review_required is not None:
-            attempt.review_required = review_required
+            values["review_required"] = review_required
+
+        await self.session.execute(
+            update(CoursePaymentModel)
+            .where(
+                CoursePaymentModel.id == attempt.id,
+                CoursePaymentModel.status.not_in(TERMINAL_STATUSES),
+            )
+            .values(**values)
+        )
         if commit:
             await self.session.commit()
+        await self.session.refresh(attempt)
         return attempt
 
     async def get_pending_payments(self):

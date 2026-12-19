@@ -339,6 +339,122 @@ class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved_attempt.status, "amount_mismatch")
         notify.assert_called_once()
 
+    async def test_valid_provider_confirmation_clears_review_and_succeeds(self):
+        attempt = await add_attempt()
+        async with AsyncSessionLocal() as session:
+            saved = await PaymentCrud(session).get_by_id(attempt.id)
+            saved.status = "unknown_status"
+            saved.review_required = True
+            await session.commit()
+
+        service = PaymentService()
+        bot = AsyncMock()
+        with patch.object(service, "_notify_and_deliver", new_callable=AsyncMock) as notify:
+            self.assertTrue(
+                await service._complete_succeeded(
+                    attempt,
+                    "payment-33",
+                    bot,
+                    provider_payment(),
+                )
+            )
+
+        notify.assert_awaited_once_with(33, bot)
+        async with AsyncSessionLocal() as session:
+            saved = await PaymentCrud(session).get_by_id(attempt.id)
+            user = await UserCrud(session).get_user(33)
+            self.assertEqual(saved.status, "succeeded")
+            self.assertFalse(saved.review_required)
+            self.assertTrue(user.payment_ok)
+
+    async def test_repeated_succeeded_confirmation_preserves_progress_and_status(self):
+        attempt = await add_attempt()
+        async with AsyncSessionLocal() as session:
+            delivery = LessonDeliveryModel(
+                user_id=33,
+                lesson_number=1,
+                materials=[
+                    {"type": "text", "text": "sent"},
+                    {"type": "video", "file_id": "next"},
+                ],
+                next_item=1,
+                finished=False,
+                auto_pending=False,
+            )
+            session.add(delivery)
+            await session.commit()
+            self.assertTrue(
+                await UserCrud(session).mark_payment_succeeded(33, "payment-33")
+            )
+            delivery = await session.get(LessonDeliveryModel, (33, 1))
+            delivery.auto_pending = False
+            await session.commit()
+
+        service = PaymentService()
+        bot = AsyncMock()
+        with patch.object(service, "_notify_and_deliver", new_callable=AsyncMock) as notify:
+            self.assertFalse(
+                await service._complete_succeeded(
+                    attempt,
+                    "payment-33",
+                    bot,
+                    provider_payment(),
+                )
+            )
+
+        notify.assert_not_awaited()
+        async with AsyncSessionLocal() as session:
+            user = await UserCrud(session).get_user(33)
+            saved = await PaymentCrud(session).get_by_id(attempt.id)
+            delivery = await session.get(LessonDeliveryModel, (33, 1))
+            self.assertTrue(user.payment_ok)
+            self.assertEqual(saved.status, "succeeded")
+            self.assertFalse(saved.review_required)
+            self.assertEqual(delivery.next_item, 1)
+            self.assertEqual(delivery.materials[0]["text"], "sent")
+            self.assertFalse(delivery.auto_pending)
+
+    async def test_terminal_payment_status_cannot_be_reactivated(self):
+        await add_attempt()
+        async with AsyncSessionLocal() as session:
+            crud = PaymentCrud(session)
+            await crud.update_status("payment-33", "succeeded")
+            saved = await crud.update_status(
+                "payment-33",
+                "pending",
+                review_required=True,
+            )
+
+        self.assertEqual(saved.status, "succeeded")
+        self.assertFalse(saved.review_required)
+
+    async def test_stale_review_task_does_not_change_terminal_payment(self):
+        attempt = await add_attempt()
+        async with AsyncSessionLocal() as session:
+            await PaymentCrud(session).update_status(
+                "payment-33",
+                "canceled",
+                review_required=False,
+            )
+
+        service = PaymentService()
+        service._active_bot = AsyncMock()
+        with patch(
+            "tgbot.services.payment.notify_admins",
+            new_callable=AsyncMock,
+        ) as notify:
+            await service._require_attempt_review(
+                attempt.id,
+                "amount_mismatch",
+                "stale task",
+            )
+
+        notify.assert_not_awaited()
+        async with AsyncSessionLocal() as session:
+            saved = await PaymentCrud(session).get_by_id(attempt.id)
+            self.assertEqual(saved.status, "canceled")
+            self.assertFalse(saved.review_required)
+
     async def test_failed_admin_notice_remains_pending_until_delivery_succeeds(self):
         attempt = await add_attempt()
         service = PaymentService()
