@@ -3,54 +3,6 @@ from sqlalchemy import select
 from tgbot.db.models import LessonModel, LessonDeliveryModel
 
 
-def _repair_identity(material: dict):
-    if material.get("type") not in {
-        "document",
-        "video",
-        "photo",
-        "audio",
-        "voice",
-        "animation",
-        "video_note",
-    }:
-        return None
-    caption = material.get("caption")
-    if not isinstance(caption, str) or not caption.strip():
-        return None
-    return (
-        material.get("type"),
-        caption,
-        material.get("caption_entities") or [],
-    )
-
-
-def _has_unique_replacement(
-    snapshot_material: dict,
-    published_materials: list,
-    snapshot_materials: list | None = None,
-) -> bool:
-    identity = _repair_identity(snapshot_material)
-    if identity is None or snapshot_materials is None:
-        return False
-    source_matches = [
-        item
-        for item in snapshot_materials
-        if _repair_identity(item) == identity
-    ]
-    if len(source_matches) != 1:
-        return False
-    candidates = [
-        item
-        for item in published_materials
-        if _repair_identity(item) == identity
-    ]
-    return (
-        len(candidates) == 1
-        and candidates[0].get("file_id")
-        and candidates[0].get("file_id") != snapshot_material.get("file_id")
-    )
-
-
 class LessonCrud:
     def __init__(self, session):
         self.session = session
@@ -77,28 +29,6 @@ class LessonCrud:
 
         lesson.materials = list(materials)
         lesson.is_published = True
-
-        deliveries = await self.session.execute(
-            select(LessonDeliveryModel).where(
-                LessonDeliveryModel.lesson_number == number,
-                LessonDeliveryModel.finished.is_(False),
-            )
-        )
-        for delivery in deliveries.scalars():
-            if delivery.next_item >= len(delivery.materials):
-                continue
-            failed_material = delivery.materials[delivery.next_item]
-            if failed_material.get("_needs_repair") and _has_unique_replacement(
-                failed_material,
-                lesson.materials,
-                delivery.materials,
-            ):
-                updated_materials = [dict(item) for item in delivery.materials]
-                updated_materials[delivery.next_item].pop(
-                    "_repair_unmatched", None
-                )
-                delivery.materials = updated_materials
-                delivery.auto_pending = True
 
         await self.session.commit()
         return lesson

@@ -14,11 +14,7 @@ from aiogram.exceptions import (
 )
 from sqlalchemy import select
 
-from tgbot.db.crud_lessons import (
-    LessonCrud,
-    _has_unique_replacement,
-    _repair_identity,
-)
+from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
 from tgbot.db.models import LessonDeliveryModel
@@ -96,36 +92,12 @@ async def _notify_material_issue_once(
             f"Урок: {number}\n"
             f"Элемент: {item_index if item_index is not None else 'навигация'}\n"
             f"Причина: {message}\n"
-            "Проверьте урок в /admin. После замены материала пользователь "
-            "сможет продолжить с того же места.",
+            "Проверьте доступность материала и свяжитесь с пользователем "
+            "при необходимости.",
         )
         if delivered and notice_index is not None:
             items[notice_index]["_admin_notified"] = True
             delivery.materials = items
-
-
-async def _notify_repair_ambiguity_once(
-    bot: Bot,
-    delivery: LessonDeliveryModel,
-    item_index: int,
-) -> None:
-    items = [dict(item) for item in delivery.materials]
-    item = items[item_index]
-    if item.get("_repair_notice_sent"):
-        return
-    delivered = await notify_admins(
-        bot,
-        "⚠️ Не удалось безопасно обновить материал в снимке урока.\n"
-        f"Пользователь: {delivery.user_id}\n"
-        f"Урок: {delivery.lesson_number}\n"
-        f"Элемент: {item_index}\n"
-        "Исправленный материал нельзя однозначно сопоставить с "
-        "повреждённым. Автоматическая доставка остановлена; уже "
-        "отправленные материалы и прогресс сохранены.",
-    )
-    if delivered:
-        item["_repair_notice_sent"] = True
-        delivery.materials = items
 
 
 async def _record_send_failure(
@@ -149,11 +121,6 @@ async def _record_send_failure(
         )
     elif isinstance(error, TelegramBadRequest):
         delivery.auto_pending = False
-        if item_index is not None:
-            items = [dict(item) for item in delivery.materials]
-            items[item_index]["_needs_repair"] = True
-            items[item_index].pop("_repair_unmatched", None)
-            delivery.materials = items
         await _notify_material_issue_once(
             bot,
             delivery,
@@ -175,6 +142,14 @@ async def _record_send_failure(
                     time.time() + max(0, float(retry_after))
                 )
                 delivery.materials = items
+        await _notify_material_issue_once(
+            bot,
+            delivery,
+            user_id,
+            number,
+            item_index,
+            str(error)[:400],
+        )
 
     await session.commit()
     logging.error(
@@ -184,60 +159,6 @@ async def _record_send_failure(
         item_index,
         exc_info=(type(error), error, error.__traceback__),
     )
-
-
-async def _repair_flagged_snapshot_item(
-    bot: Bot,
-    session,
-    delivery: LessonDeliveryModel,
-    published_materials: list,
-    item_index: int,
-) -> dict | None:
-    items = [dict(item) for item in delivery.materials]
-    item = items[item_index]
-    if not item.get("_needs_repair"):
-        return item
-
-    if item.get("_repair_unmatched"):
-        await _notify_repair_ambiguity_once(
-            bot,
-            delivery,
-            item_index,
-        )
-        await session.commit()
-        return None
-
-    identity = _repair_identity(item)
-    candidates = [
-        material
-        for material in published_materials
-        if identity is not None and _repair_identity(material) == identity
-    ]
-    if (
-        not _has_unique_replacement(
-            item,
-            published_materials,
-            delivery.materials,
-        )
-    ):
-        item["_repair_unmatched"] = True
-        delivery.materials = items
-        delivery.auto_pending = False
-        await session.commit()
-        await _notify_repair_ambiguity_once(bot, delivery, item_index)
-        await session.commit()
-        return None
-
-    corrected = dict(candidates[0])
-    if item.get("_admin_notified"):
-        corrected["_admin_notified"] = True
-    corrected.pop("_needs_repair", None)
-    corrected.pop("_repair_unmatched", None)
-    items[item_index] = corrected
-    delivery.materials = items
-    delivery.auto_pending = True
-    await session.commit()
-    return corrected
 
 
 async def send_lesson(
@@ -335,15 +256,7 @@ async def send_lesson(
 
             while delivery.next_item < len(delivery.materials):
                 item_index = delivery.next_item
-                material = await _repair_flagged_snapshot_item(
-                    bot,
-                    session,
-                    delivery,
-                    list(lesson.materials) if lesson else [],
-                    item_index,
-                )
-                if material is None:
-                    return False
+                material = delivery.materials[item_index]
                 try:
                     await _send_material_with_retries(bot, user_id, material)
                 except Exception as error:
@@ -361,11 +274,8 @@ async def send_lesson(
                 delivery.next_item += 1
                 items = [dict(item) for item in delivery.materials]
                 for internal_key in (
-                    "_needs_repair",
                     "_admin_notified",
                     "_delivery_blocked",
-                    "_repair_unmatched",
-                    "_repair_notice_sent",
                     "_retry_after_until",
                 ):
                     items[item_index].pop(internal_key, None)
