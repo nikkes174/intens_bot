@@ -18,7 +18,12 @@ __pycache__/
 .ruff_cache/
 .coverage
 htmlcov/
-
+.pytest-tmp6
+.pytest-tmp-ci-imports
+.pytest-tmp-final-20261018
+.pytest-tmp-lint-fix
+.pytest-tmp-lint-fix2
+.pytest-tmp5
 .tmp/
 tmp/
 temp/
