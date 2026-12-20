@@ -16,7 +16,7 @@ from tgbot.db.models import (
     LessonModel,
     UserModel,
 )
-from tgbot.services.lessons import send_lesson
+from tgbot.services.lessons import _send_navigation_with_retries, send_lesson
 from tgbot.services.delivery_errors import notify_admins
 
 
@@ -111,10 +111,54 @@ class LessonDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         final_message = bot.send_message.await_args_list[-1]
         self.assertIn("Курс завершён", final_message.args[1])
-        self.assertNotIn("reply_markup", final_message.kwargs)
+        self.assertIsNone(final_message.kwargs["reply_markup"])
         async with AsyncSessionLocal() as session:
             delivery = await LessonCrud(session).get_delivery(11, 6)
             self.assertTrue(delivery.finished)
+
+    async def test_navigation_messages_include_links_for_the_right_lessons(self):
+        bot = AsyncMock()
+
+        for number in range(1, 7):
+            await _send_navigation_with_retries(bot, 11, number)
+
+        messages = [call.args[1] for call in bot.send_message.await_args_list]
+        first_message = messages[0]
+        self.assertIn(
+            '🤖 <a href="https://t.me/unlimitsub_v1_bot">'
+            "Бот для оплаты ChatGPT</a>",
+            first_message,
+        )
+        self.assertIn(
+            '🌐 <a href="https://t.me/BlackGateGuard_bot">'
+            "Подключение бесплатного VPN на 7 дней</a>",
+            first_message,
+        )
+        self.assertNotIn("Log_Alexandra", first_message)
+
+        photo_review_text = (
+            '📸 Ваши фотографии можете отправлять '
+            '<a href="https://t.me/Log_Alexandra">мне</a>'
+            " для совместного разбора."
+        )
+        for message in messages[1:]:
+            self.assertNotIn("unlimitsub_v1_bot", message)
+            self.assertNotIn("BlackGateGuard_bot", message)
+            self.assertTrue(message.endswith(photo_review_text))
+
+        for call in bot.send_message.await_args_list:
+            self.assertEqual(call.kwargs["parse_mode"], "HTML")
+            self.assertTrue(call.kwargs["disable_web_page_preview"])
+
+        for number, call in enumerate(bot.send_message.await_args_list, start=1):
+            keyboard = call.kwargs["reply_markup"]
+            if number < 6:
+                self.assertEqual(
+                    keyboard.inline_keyboard[0][0].callback_data,
+                    f"course_lesson:{number + 1}",
+                )
+            else:
+                self.assertIsNone(keyboard)
 
     async def test_repeated_next_lesson_press_does_not_create_duplicate_navigation(self):
         bot = AsyncMock()

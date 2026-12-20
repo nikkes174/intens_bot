@@ -41,20 +41,57 @@ async def _send_material_with_retries(bot: Bot, user_id: int, material: dict):
             await asyncio.sleep(min(2 ** attempt, 8))
 
 
-async def _send_navigation_with_retries(bot: Bot, user_id: int, number: int):
+FIRST_LESSON_LINKS = (
+    "Для прохождения курса вам могут пригодиться:\n\n"
+    '🤖 <a href="https://t.me/unlimitsub_v1_bot">'
+    "Бот для оплаты ChatGPT</a>\n\n"
+    '🌐 <a href="https://t.me/BlackGateGuard_bot">'
+    "Подключение бесплатного VPN на 7 дней</a>"
+)
+
+PHOTO_REVIEW_TEXT = (
+    '📸 Ваши фотографии можете отправлять '
+    '<a href="https://t.me/Log_Alexandra">мне</a>'
+    ' для совместного разбора.'
+)
+
+
+async def _send_navigation_with_retries(
+    bot: Bot, user_id: int, number: int
+):
     for attempt in range(MAX_SEND_ATTEMPTS):
         try:
-            if number < 6:
-                return await bot.send_message(
-                    user_id,
-                    f"Урок №{number} открыт.\n\n"
-                    "Когда будете готовы, переходите к следующему уроку.",
-                    reply_markup=next_lesson_keyboard(number),
+            if number == 1:
+                text = (
+                    "📚 <b>Урок №1 открыт.</b>\n\n"
+                    f"{FIRST_LESSON_LINKS}\n\n"
+                    "Когда будете готовы, переходите "
+                    "к следующему уроку."
                 )
+            elif number < 6:
+                text = (
+                    f"📚 <b>Урок №{number} открыт.</b>\n\n"
+                    "Когда будете готовы, переходите "
+                    "к следующему уроку.\n\n"
+                    f"{PHOTO_REVIEW_TEXT}"
+                )
+            else:
+                text = (
+                    "🎉 <b>Курс завершён!</b>\n\n"
+                    "Вы получили все 6 уроков. "
+                    "Спасибо за участие!\n\n"
+                    f"{PHOTO_REVIEW_TEXT}"
+                )
+
             return await bot.send_message(
                 user_id,
-                "🎉 <b>Курс завершён!</b>\n\n"
-                "Вы получили все 6 уроков. Спасибо за участие!",
+                text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=(
+                    next_lesson_keyboard(number)
+                    if number < 6 else None
+                ),
             )
         except TelegramRetryAfter as error:
             if attempt + 1 >= MAX_SEND_ATTEMPTS:
