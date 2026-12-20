@@ -123,6 +123,22 @@ class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_database()
 
+    async def test_new_payment_payload_uses_sbp_with_redirect_confirmation(self):
+        service = PaymentService()
+        service.return_url = "https://t.me/course"
+
+        payload = service._new_payload(33, Decimal("125.50"))
+
+        self.assertEqual(payload["payment_method_data"], {"type": "sbp"})
+        self.assertEqual(
+            payload["confirmation"],
+            {
+                "type": "redirect",
+                "return_url": "https://t.me/course",
+            },
+        )
+        self.assertTrue(payload["capture"])
+
     async def test_atomic_success_creates_first_delivery_and_preserves_existing_progress(self):
         await add_attempt()
         async with AsyncSessionLocal() as session:

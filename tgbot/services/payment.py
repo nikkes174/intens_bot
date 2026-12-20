@@ -81,6 +81,7 @@ class PaymentService:
     def _new_payload(self, user_id: int, amount: Decimal) -> dict:
         return {
             "amount": {"value": f"{amount:.2f}", "currency": "RUB"},
+            "payment_method_data": {"type": "sbp"},
             "confirmation": {
                 "type": "redirect",
                 "return_url": self.return_url or "https://t.me/",
