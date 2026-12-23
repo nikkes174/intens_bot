@@ -302,6 +302,48 @@ class PaymentCrud:
         await self.session.refresh(attempt)
         return attempt
 
+    async def cancel_payment(
+        self,
+        payment_id: str,
+        *,
+        commit: bool = True,
+    ) -> tuple[CoursePaymentModel | None, bool]:
+        """Cancel an attempt and report whether cancellation is confirmed.
+
+        The regular status updater intentionally keeps returning an attempt
+        when a terminal row was not changed for compatibility with existing
+        reconciliation code. Cancellation needs stricter semantics: a
+        promotional reservation may be released only after the payment is
+        known to be canceled, never after a stale canceled notification for a
+        succeeded payment.
+        """
+
+        attempt = await self.get_by_payment_id(payment_id)
+        if attempt is None:
+            return None, False
+        if attempt.status == "canceled":
+            if commit:
+                await self.session.commit()
+            return attempt, True
+        if attempt.status in TERMINAL_STATUSES:
+            if commit:
+                await self.session.commit()
+            return attempt, False
+
+        result = await self.session.execute(
+            update(CoursePaymentModel)
+            .where(
+                CoursePaymentModel.id == attempt.id,
+                CoursePaymentModel.status.not_in(TERMINAL_STATUSES),
+            )
+            .values(status="canceled", review_required=False)
+        )
+        canceled = result.rowcount == 1
+        if commit:
+            await self.session.commit()
+        await self.session.refresh(attempt)
+        return attempt, canceled
+
     async def get_pending_payments(self):
         result = await self.session.execute(
             select(CoursePaymentModel)

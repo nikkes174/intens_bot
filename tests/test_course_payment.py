@@ -170,6 +170,27 @@ class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
         service.shop_id, service.secret_key = "test-shop", "test-key"
         return service
 
+    async def _confirm_payment(
+        self,
+        service: PaymentService,
+        user_id: int,
+        amount: Decimal,
+    ):
+        await self._create_pending_promotion_payment(service, user_id)
+        async with AsyncSessionLocal() as session:
+            attempt = await PaymentCrud(session).get_by_payment_id(
+                f"payment-{user_id}"
+            )
+        payment = provider_payment(
+            payment_id=f"payment-{user_id}",
+            status="succeeded",
+            user_id=user_id,
+            value=f"{amount:.2f}",
+        )
+        self.assertTrue(
+            await service._complete_succeeded(attempt, attempt.payment_id, None, payment)
+        )
+
     async def test_first_three_unique_buyers_get_promotional_amount(self):
         service = self._promotion_service()
 
@@ -358,6 +379,87 @@ class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
         async with AsyncSessionLocal() as session:
             payment = await PaymentCrud(session).get_by_payment_id("payment-704")
         self.assertEqual(payment.amount, Decimal("100.00"))
+
+    async def test_three_successful_purchases_close_promotion(self):
+        service = self._promotion_service()
+        for user_id in (801, 802, 803):
+            await self._confirm_payment(service, user_id, Decimal("50.00"))
+
+        await self._create_pending_promotion_payment(service, 804)
+        async with AsyncSessionLocal() as session:
+            payment = await PaymentCrud(session).get_by_payment_id("payment-804")
+        self.assertEqual(payment.amount, Decimal("100.00"))
+
+    async def test_successful_admin_purchase_does_not_consume_promotion_slot(self):
+        with patch.dict(os.environ, {"ADM_ADS": "9011"}, clear=False):
+            service = self._promotion_service()
+            await self._confirm_payment(service, 9011, Decimal("100.00"))
+            await self._create_pending_promotion_payment(service, 9012)
+
+        async with AsyncSessionLocal() as session:
+            payment = await PaymentCrud(session).get_by_payment_id("payment-9012")
+        self.assertEqual(payment.amount, Decimal("50.00"))
+
+    async def test_previous_successful_purchases_are_counted(self):
+        async with AsyncSessionLocal() as session:
+            session.add_all(
+                [
+                    UserModel(user_id=user_id, payment_ok=True)
+                    for user_id in (1001, 1002, 1003)
+                ]
+            )
+            await session.commit()
+
+        service = self._promotion_service()
+        await self._create_pending_promotion_payment(service, 1004)
+        async with AsyncSessionLocal() as session:
+            payment = await PaymentCrud(session).get_by_payment_id("payment-1004")
+        self.assertEqual(payment.amount, Decimal("100.00"))
+
+    async def test_stale_canceled_status_does_not_release_successful_reservation(self):
+        service = self._promotion_service()
+        await self._confirm_payment(service, 1101, Decimal("50.00"))
+
+        await service._cancel_attempt(1101, "payment-1101")
+
+        async with AsyncSessionLocal() as session:
+            crud = PaymentCrud(session)
+            payment = await crud.get_by_payment_id("payment-1101")
+            reservation = await crud.get_promotion_reservation(payment.id)
+            user = await UserCrud(session).get_user(1101)
+        self.assertEqual(payment.status, "succeeded")
+        self.assertEqual(reservation.status, "succeeded")
+        self.assertTrue(user.payment_ok)
+
+    async def test_invalid_or_empty_first_free_falls_back_to_standard_amount(self):
+        service = self._promotion_service()
+        for index, value in enumerate((None, "", "not-a-price"), start=1):
+            service.first_free = value
+            self.assertEqual(
+                await service.get_current_amount(1200 + index),
+                Decimal("100.00"),
+            )
+
+    async def test_price_preview_detects_amount_change_before_payment_creation(self):
+        service = self._promotion_service()
+        self.assertEqual(
+            await service.get_current_amount(1301),
+            Decimal("50.00"),
+        )
+
+        for user_id in (1302, 1303, 1304):
+            await self._create_pending_promotion_payment(service, user_id)
+        await self._create_pending_promotion_payment(service, 1301)
+
+        async with AsyncSessionLocal() as session:
+            payment = await PaymentCrud(session).get_by_payment_id("payment-1301")
+        self.assertEqual(payment.amount, Decimal("100.00"))
+        self.assertTrue(
+            service.consume_price_change(1301, payment.amount)
+        )
+        self.assertFalse(
+            service.consume_price_change(1301, Decimal("100.00"))
+        )
 
     async def test_atomic_success_creates_first_delivery_and_preserves_existing_progress(self):
         await add_attempt()

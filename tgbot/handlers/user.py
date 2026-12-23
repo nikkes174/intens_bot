@@ -199,13 +199,23 @@ async def pay_one_month(callback_query: CallbackQuery, bot: Bot):
     )
     payment_amount = await payment_service.get_payment_amount(payment_id)
     formatted_amount = format_course_amount(payment_amount)
+    price_notice = ""
+    if payment_service.consume_price_change(
+        callback_query.from_user.id,
+        payment_amount,
+    ) and formatted_amount:
+        price_notice = (
+            "⚠️ Акционная стоимость больше недоступна — "
+            f"цена курса изменилась на {formatted_amount} ₽.\n\n"
+        )
     if not payment_url:
         amount_text = (
             f" на сумму {formatted_amount} ₽" if formatted_amount else ""
         )
         await bot.send_message(
             callback_query.from_user.id,
-            f"Для вас уже создан платёж{amount_text}, но ссылка недоступна. "
+            f"{price_notice}Для вас уже создан платёж{amount_text}, "
+            "но ссылка недоступна. "
             "Если вы открывали её ранее, завершите оплату по ней; "
             "бот продолжит проверять статус.",
         )
@@ -213,6 +223,7 @@ async def pay_one_month(callback_query: CallbackQuery, bot: Bot):
 
     amount_text = f" на сумму {formatted_amount} ₽" if formatted_amount else ""
     text = (
+        price_notice +
         f'<a href="{escape(payment_url, quote=True)}">'
         f"👉 Нажмите сюда, чтобы перейти к оплате{amount_text}"
         "</a>\n\n"
