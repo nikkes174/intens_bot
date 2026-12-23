@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from config import (
     OFFER_URL,
     PERSONAL_DATA_CONSENT_URL,
@@ -24,8 +26,21 @@ START_TEXT = """
 📚 PDF-материалы для самостоятельного изучения.
 
 Сразу после оплаты вам станет доступен первый урок. Проходите обучение в удобном для вас темпе, последовательно открывая следующие уроки прямо в Telegram.
-
-💳 <b>Стоимость полного курса — 990 ₽</b>
-
-Единоразовая оплата за все 6 уроков.
 """
+
+
+def format_course_amount(amount: Decimal | str | None) -> str | None:
+    if amount is None:
+        return None
+    return f"{Decimal(str(amount)):.2f}"
+
+
+def course_details_text(amount: Decimal | str | None) -> str:
+    formatted_amount = format_course_amount(amount)
+    if formatted_amount is None:
+        return START_TEXT
+    return (
+        f"{START_TEXT}\n"
+        f"💳 <b>Стоимость полного курса — {formatted_amount} ₽</b>\n\n"
+        "Единоразовая оплата за все 6 уроков."
+    )

@@ -14,6 +14,8 @@ YOOKASSA_SECRET = os.getenv('YOOKASSA_SECRET_KEY')
 
 PAYMENT_AMOUNT = os.getenv('PAYMENT_AMOUNT')
 
+FIRST_FREE = os.getenv('FIRST_FREE')
+
 # Публичная оферта
 OFFER_URL = "https://drive.google.com/file/d/1irQdEarHiiawfihKLrKiUYQ5F3oBGLM0/view"
 

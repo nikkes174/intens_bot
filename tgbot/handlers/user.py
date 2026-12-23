@@ -11,7 +11,11 @@ from tgbot.db.crud_intro import IntroCrud
 from tgbot.db.crud_lessons import LessonCrud
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
-from tgbot.handlers.handlers_texts import ACCES_HANDLER, START_TEXT
+from tgbot.handlers.handlers_texts import (
+    ACCES_HANDLER,
+    course_details_text,
+    format_course_amount,
+)
 from tgbot.keyboards.inline import (
     access_kb,
     course_intro_keyboard,
@@ -127,8 +131,9 @@ async def course_details(callback: CallbackQuery, bot: Bot):
         )
         return
 
+    amount = await payment_service.get_current_amount(callback.from_user.id)
     await callback.message.answer(
-        START_TEXT,
+        course_details_text(amount),
         reply_markup=first_start_keyboard(),
         parse_mode="HTML",
     )
@@ -192,18 +197,24 @@ async def pay_one_month(callback_query: CallbackQuery, bot: Bot):
     payment_service.start_payment_monitor(
         payment_id, callback_query.from_user.id, bot
     )
+    payment_amount = await payment_service.get_payment_amount(payment_id)
+    formatted_amount = format_course_amount(payment_amount)
     if not payment_url:
+        amount_text = (
+            f" на сумму {formatted_amount} ₽" if formatted_amount else ""
+        )
         await bot.send_message(
             callback_query.from_user.id,
-            "Для вас уже создан платёж, но ссылка недоступна. "
+            f"Для вас уже создан платёж{amount_text}, но ссылка недоступна. "
             "Если вы открывали её ранее, завершите оплату по ней; "
             "бот продолжит проверять статус.",
         )
         return
 
+    amount_text = f" на сумму {formatted_amount} ₽" if formatted_amount else ""
     text = (
         f'<a href="{escape(payment_url, quote=True)}">'
-        "👉 Нажмите сюда, чтобы перейти к оплате"
+        f"👉 Нажмите сюда, чтобы перейти к оплате{amount_text}"
         "</a>\n\n"
         "После успешной оплаты вы получите первый урок и доступ "
         "к остальным материалам курса."

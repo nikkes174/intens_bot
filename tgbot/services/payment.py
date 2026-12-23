@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from sqlalchemy import select, update
 from yookassa import Configuration, Payment
 
-from config import PAYMENT_AMOUNT
+from config import FIRST_FREE, PAYMENT_AMOUNT
 from tgbot.db.crud_payments import TERMINAL_STATUSES, PaymentCrud
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal
@@ -53,6 +53,7 @@ class PaymentService:
         self.secret_key = os.getenv("YOOKASSA_SECRET_KEY")
         self.return_url = os.getenv("YOOKASSA_RETURN_URL")
         self.amount = PAYMENT_AMOUNT
+        self.first_free = FIRST_FREE
         self._tasks: dict[str, asyncio.Task] = {}
         self._payment_locks = defaultdict(asyncio.Lock)
         self._notification_locks = defaultdict(asyncio.Lock)
@@ -66,17 +67,38 @@ class PaymentService:
         Configuration.secret_key = self.secret_key
 
     @staticmethod
-    def _parse_amount(value: object) -> Decimal:
+    def _parse_amount(value: object, setting_name: str = "PAYMENT_AMOUNT") -> Decimal:
         try:
             raw_amount = Decimal(str(value))
             amount = raw_amount.quantize(Decimal("0.01"))
         except (InvalidOperation, ValueError, TypeError) as error:
-            raise ValueError("PAYMENT_AMOUNT must be a valid decimal amount") from error
+            raise ValueError(
+                f"{setting_name} must be a valid decimal amount"
+            ) from error
         if not amount.is_finite() or amount <= 0 or amount != raw_amount:
             raise ValueError(
-                "PAYMENT_AMOUNT must be positive and have at most two decimal places"
+                f"{setting_name} must be positive and have at most two decimal places"
             )
         return amount
+
+    @staticmethod
+    def _admin_ids() -> set[int]:
+        admin_ids: set[int] = set()
+        for raw_value in os.getenv("ADM_ADS", "").split(","):
+            value = raw_value.strip()
+            if not value:
+                continue
+            try:
+                admin_ids.add(int(value))
+            except ValueError:
+                logging.error("Ignoring non-numeric ADM_ADS entry")
+        return admin_ids
+
+    @staticmethod
+    def _configured_value(value: object) -> object | None:
+        if value is None or not str(value).strip():
+            return None
+        return value
 
     def _new_payload(self, user_id: int, amount: Decimal) -> dict:
         return {
@@ -134,21 +156,71 @@ class PaymentService:
 
             return await self._create_new_attempt(user_id, username)
 
+    async def get_payment_amount(self, payment_id: str) -> Decimal | None:
+        """Return the immutable amount saved for a YooKassa payment."""
+
+        async with AsyncSessionLocal() as session:
+            attempt = await PaymentCrud(session).get_by_payment_id(payment_id)
+            return Decimal(attempt.amount) if attempt is not None else None
+
+    async def get_current_amount(self, user_id: int) -> Decimal | None:
+        """Preview the amount that would be used for a new payment."""
+
+        admin_ids = self._admin_ids()
+        async with AsyncSessionLocal() as session:
+            attempt = await PaymentCrud(session).get_active_payment(user_id)
+            if attempt is not None:
+                return Decimal(attempt.amount)
+            try:
+                standard_amount = self._parse_amount(self.amount)
+            except ValueError:
+                # Keep the informational screen usable when payment settings
+                # have not been configured yet. Payment creation still fails
+                # loudly.
+                return None
+            if user_id in admin_ids:
+                return standard_amount
+            promotional_value = self._configured_value(self.first_free)
+            if promotional_value is None:
+                return standard_amount
+            promotional_amount = self._parse_amount(
+                promotional_value, "FIRST_FREE"
+            )
+            if await PaymentCrud(session).can_reserve_promotion(admin_ids):
+                return promotional_amount
+        return standard_amount
+
     async def _create_new_attempt(
         self,
         user_id: int,
         username: Optional[str],
     ) -> tuple[str, Optional[str]]:
-        amount = self._parse_amount(self.amount)
-        payload = self._new_payload(user_id, amount)
+        standard_amount = self._parse_amount(self.amount)
+        admin_ids = self._admin_ids()
+        promotional_amount = None
+        if user_id not in admin_ids:
+            promotional_value = self._configured_value(self.first_free)
+            if promotional_value is not None:
+                promotional_amount = self._parse_amount(
+                    promotional_value, "FIRST_FREE"
+                )
+        standard_payload = self._new_payload(user_id, standard_amount)
+        promotional_payload = (
+            self._new_payload(user_id, promotional_amount)
+            if promotional_amount is not None
+            else None
+        )
         idempotency_key = uuid.uuid4().hex
         try:
             async with AsyncSessionLocal() as session:
-                attempt = await PaymentCrud(session).create_payment_attempt(
+                attempt = await PaymentCrud(session).create_course_payment_attempt(
                     user_id,
-                    amount,
+                    standard_amount,
+                    promotional_amount,
                     idempotency_key,
-                    payload,
+                    standard_payload,
+                    promotional_payload,
+                    admin_ids,
                 )
         except Exception:
             logging.exception("Could not save payment attempt for user %s", user_id)
@@ -454,7 +526,11 @@ class PaymentService:
         payment=None,
     ) -> bool:
         async with AsyncSessionLocal() as session:
-            current_attempt = await PaymentCrud(session).get_by_id(attempt.id)
+            crud = PaymentCrud(session)
+            # Successful confirmations also consume a slot. Serialize them
+            # with new reservations before reading the current attempt.
+            await crud._lock_promotion_state()
+            current_attempt = await crud.get_by_id(attempt.id)
             if (
                 current_attempt is None
                 or current_attempt.user_id != attempt.user_id
@@ -484,7 +560,9 @@ class PaymentService:
             return False
 
         async with AsyncSessionLocal() as session:
-            current_attempt = await PaymentCrud(session).get_by_id(attempt.id)
+            crud = PaymentCrud(session)
+            await crud._lock_promotion_state()
+            current_attempt = await crud.get_by_id(attempt.id)
             if (
                 current_attempt is None
                 or current_attempt.user_id != attempt.user_id
@@ -498,6 +576,12 @@ class PaymentService:
                 commit=False,
                 provider_confirmed=True,
             )
+            if newly_paid:
+                await PaymentCrud(session).update_promotion_reservation(
+                    attempt.id,
+                    "succeeded",
+                    commit=False,
+                )
             await session.commit()
 
         if newly_paid and bot is not None:
@@ -548,6 +632,7 @@ class PaymentService:
     ) -> None:
         async with AsyncSessionLocal() as session:
             crud = PaymentCrud(session)
+            await crud._lock_promotion_state()
             attempt = await crud.get_by_payment_id(payment_id)
             if attempt is None:
                 attempt = await crud.create_legacy_historical_payment(
@@ -670,12 +755,19 @@ class PaymentService:
 
     async def _cancel_attempt(self, user_id: int, payment_id: str) -> None:
         async with AsyncSessionLocal() as session:
-            await PaymentCrud(session).update_status(
+            crud = PaymentCrud(session)
+            attempt = await crud.update_status(
                 payment_id,
                 "canceled",
                 review_required=False,
                 commit=False,
             )
+            if attempt is not None:
+                await crud.update_promotion_reservation(
+                    attempt.id,
+                    "canceled",
+                    commit=False,
+                )
             await UserCrud(session).clear_canceled_payment(
                 user_id, payment_id, commit=False
             )

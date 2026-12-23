@@ -3,6 +3,7 @@ os.environ.setdefault("DB", "sqlite+aiosqlite:///:memory:")
 
 import asyncio
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -35,13 +36,15 @@ except ModuleNotFoundError:
 
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tgbot.db.crud_payments import PaymentCrud
 from tgbot.db.crud_users import UserCrud
 from tgbot.db.db import AsyncSessionLocal, Base, init_db
 from tgbot.db.models import (
     CoursePaymentModel,
+    CoursePromotionReservationModel,
+    CoursePromotionStateModel,
     LegacyPaymentReviewModel,
     LessonDeliveryModel,
     LessonModel,
@@ -58,6 +61,9 @@ async def reset_database():
     await init_db()
     async with AsyncSessionLocal() as session:
         await session.execute(CoursePaymentModel.__table__.delete())
+        await session.execute(
+            CoursePromotionReservationModel.__table__.delete()
+        )
         await session.execute(LegacyPaymentReviewModel.__table__.delete())
         await session.execute(LessonDeliveryModel.__table__.delete())
         await session.execute(LessonModel.__table__.delete())
@@ -138,6 +144,220 @@ class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertTrue(payload["capture"])
+
+    async def _create_pending_promotion_payment(
+        self,
+        service: PaymentService,
+        user_id: int,
+    ):
+        provider = provider_payment(
+            payment_id=f"payment-{user_id}",
+            status="pending",
+            user_id=user_id,
+            value="100.00",
+            url=f"https://pay.example/{user_id}",
+        )
+        with patch.object(service, "_configure_yookassa"), patch(
+            "tgbot.services.payment.Payment.create",
+            return_value=provider,
+        ):
+            return await service.create_payment(user_id, f"user-{user_id}")
+
+    def _promotion_service(self) -> PaymentService:
+        service = PaymentService()
+        service.amount = "100.00"
+        service.first_free = "50.00"
+        service.shop_id, service.secret_key = "test-shop", "test-key"
+        return service
+
+    async def test_first_three_unique_buyers_get_promotional_amount(self):
+        service = self._promotion_service()
+
+        for user_id in (101, 102, 103, 104):
+            await self._create_pending_promotion_payment(service, user_id)
+
+        async with AsyncSessionLocal() as session:
+            payments = (
+                await session.execute(
+                    select(CoursePaymentModel).order_by(CoursePaymentModel.user_id)
+                )
+            ).scalars().all()
+
+        self.assertEqual(
+            [Decimal(payment.amount) for payment in payments],
+            [Decimal("50.00")] * 3 + [Decimal("100.00")],
+        )
+
+    async def test_admin_does_not_consume_promotional_slot(self):
+        with patch.dict(os.environ, {"ADM_ADS": "9001"}, clear=False):
+            service = self._promotion_service()
+            await self._create_pending_promotion_payment(service, 9001)
+            for user_id in (201, 202, 203):
+                await self._create_pending_promotion_payment(service, user_id)
+
+        async with AsyncSessionLocal() as session:
+            payments = (
+                await session.execute(
+                    select(CoursePaymentModel).order_by(CoursePaymentModel.user_id)
+                )
+            ).scalars().all()
+
+        self.assertEqual(
+            {payment.user_id: Decimal(payment.amount) for payment in payments},
+            {
+                9001: Decimal("100.00"),
+                201: Decimal("50.00"),
+                202: Decimal("50.00"),
+                203: Decimal("50.00"),
+            },
+        )
+
+    async def test_canceled_promotion_payment_releases_slot(self):
+        service = self._promotion_service()
+        await self._create_pending_promotion_payment(service, 301)
+
+        canceled = provider_payment(
+            payment_id="payment-301",
+            status="canceled",
+            user_id=301,
+            value="50.00",
+        )
+        with patch.object(service, "_configure_yookassa"), patch(
+            "tgbot.services.payment.Payment.find_one",
+            return_value=canceled,
+        ):
+            await service._wait_for_payment("payment-301", 301, AsyncMock())
+
+        await self._create_pending_promotion_payment(service, 302)
+        async with AsyncSessionLocal() as session:
+            payment = (
+                await PaymentCrud(session).get_by_payment_id("payment-302")
+            )
+            reservation = await PaymentCrud(session).get_promotion_reservation(
+                payment.id
+            )
+        self.assertEqual(payment.amount, Decimal("50.00"))
+        self.assertEqual(reservation.status, "reserved")
+
+    async def test_parallel_buyers_cannot_exceed_three_promotional_reservations(self):
+        service = self._promotion_service()
+        user_ids = range(401, 411)
+        database_file = tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False)
+        database_file.close()
+        test_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{database_file.name}"
+        )
+        test_sessionmaker = async_sessionmaker(
+            test_engine,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        async with test_engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with test_sessionmaker() as session:
+            session.add(CoursePromotionStateModel(id=1))
+            await session.commit()
+
+        async def create(user_id):
+            return await service.create_payment(user_id, f"user-{user_id}")
+
+        def create_provider(payload, _idempotency_key):
+            user_id = int(payload["metadata"]["user_id"])
+            return provider_payment(
+                payment_id=f"payment-{user_id}",
+                status="pending",
+                user_id=user_id,
+                value=payload["amount"]["value"],
+                url=f"https://pay.example/{user_id}",
+            )
+
+        try:
+            with patch(
+                "tgbot.services.payment.AsyncSessionLocal",
+                test_sessionmaker,
+            ), patch.object(service, "_configure_yookassa"), patch(
+                "tgbot.services.payment.Payment.create",
+                side_effect=create_provider,
+            ):
+                await asyncio.gather(*(create(user_id) for user_id in user_ids))
+
+            async with test_sessionmaker() as session:
+                payments = (
+                    await session.execute(select(CoursePaymentModel))
+                ).scalars().all()
+                reservations = (
+                    await session.execute(
+                        select(CoursePromotionReservationModel).where(
+                            CoursePromotionReservationModel.status == "reserved"
+                        )
+                    )
+                ).scalars().all()
+        finally:
+            await test_engine.dispose()
+            os.unlink(database_file.name)
+
+        self.assertEqual(
+            sum(Decimal(payment.amount) == Decimal("50.00") for payment in payments),
+            3,
+        )
+        self.assertEqual(len(reservations), 3)
+
+    async def test_repeated_attempt_reuses_one_promotional_reservation(self):
+        service = self._promotion_service()
+        first = await self._create_pending_promotion_payment(service, 501)
+        pending = provider_payment(
+            payment_id="payment-501",
+            status="pending",
+            user_id=501,
+            value="50.00",
+        )
+        with patch.object(service, "_configure_yookassa"), patch(
+            "tgbot.services.payment.Payment.find_one",
+            return_value=pending,
+        ) as find_one:
+            second = await service.create_payment(501, "user-501")
+
+        self.assertEqual(first[0], second[0])
+        find_one.assert_called_once()
+        async with AsyncSessionLocal() as session:
+            reservations = (
+                await session.execute(
+                    select(CoursePromotionReservationModel)
+                )
+            ).scalars().all()
+        self.assertEqual(len(reservations), 1)
+
+    async def test_existing_payment_keeps_saved_amount_after_configuration_change(self):
+        service = self._promotion_service()
+        await self._create_pending_promotion_payment(service, 601)
+        service.first_free = "5.00"
+        service.amount = "200.00"
+        pending = provider_payment(
+            payment_id="payment-601",
+            status="pending",
+            user_id=601,
+            value="50.00",
+        )
+        with patch.object(service, "_configure_yookassa"), patch(
+            "tgbot.services.payment.Payment.find_one",
+            return_value=pending,
+        ):
+            await service.create_payment(601, "user-601")
+
+        async with AsyncSessionLocal() as session:
+            payment = await PaymentCrud(session).get_by_payment_id("payment-601")
+        self.assertEqual(payment.amount, Decimal("50.00"))
+
+    async def test_promotion_state_survives_new_service_instance(self):
+        first_service = self._promotion_service()
+        for user_id in (701, 702, 703):
+            await self._create_pending_promotion_payment(first_service, user_id)
+
+        second_service = self._promotion_service()
+        await self._create_pending_promotion_payment(second_service, 704)
+        async with AsyncSessionLocal() as session:
+            payment = await PaymentCrud(session).get_by_payment_id("payment-704")
+        self.assertEqual(payment.amount, Decimal("100.00"))
 
     async def test_atomic_success_creates_first_delivery_and_preserves_existing_progress(self):
         await add_attempt()

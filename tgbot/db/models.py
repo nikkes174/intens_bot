@@ -113,6 +113,41 @@ class CoursePaymentModel(Base):
     )
 
 
+class CoursePromotionStateModel(Base):
+    """Persistent singleton used to serialize promotional-slot allocation."""
+
+    __tablename__ = "course_promotion_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
+class CoursePromotionReservationModel(Base):
+    """A promotional slot reserved by one course payment attempt."""
+
+    __tablename__ = "course_promotion_reservations"
+    __table_args__ = (
+        Index(
+            "uq_course_promotion_reservations_attempt",
+            "payment_attempt_id",
+            unique=True,
+        ),
+        Index(
+            "ix_course_promotion_reservations_active",
+            "status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    payment_attempt_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="reserved"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+
 class LegacyPaymentReviewModel(Base):
     """Review queue for legacy payments that have no saved expected amount."""
 
