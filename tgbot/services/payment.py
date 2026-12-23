@@ -59,7 +59,6 @@ class PaymentService:
         self._notification_locks = defaultdict(asyncio.Lock)
         self._delivery_retry_state: dict[tuple[int, int, int], tuple[int, datetime]] = {}
         self._active_bot: Bot | None = None
-        self._price_previews: dict[int, Decimal] = {}
 
     def _configure_yookassa(self) -> None:
         if not self.shop_id or not self.secret_key:
@@ -110,28 +109,6 @@ class PaymentService:
         except ValueError as error:
             logging.warning("Ignoring invalid FIRST_FREE: %s", error)
             return None
-
-    def _remember_price_preview(
-        self,
-        user_id: int,
-        amount: Decimal | None,
-    ) -> None:
-        if amount is None:
-            self._price_previews.pop(user_id, None)
-        else:
-            self._price_previews[user_id] = Decimal(amount)
-
-    def consume_price_change(
-        self,
-        user_id: int,
-        actual_amount: Decimal | None,
-    ) -> bool:
-        """Consume a details-screen preview and compare it with saved price."""
-
-        preview_amount = self._price_previews.pop(user_id, None)
-        if preview_amount is None or actual_amount is None:
-            return False
-        return preview_amount != Decimal(actual_amount)
 
     def _new_payload(self, user_id: int, amount: Decimal) -> dict:
         return {
@@ -203,28 +180,21 @@ class PaymentService:
         async with AsyncSessionLocal() as session:
             attempt = await PaymentCrud(session).get_active_payment(user_id)
             if attempt is not None:
-                amount = Decimal(attempt.amount)
-                self._remember_price_preview(user_id, amount)
-                return amount
+                return Decimal(attempt.amount)
             try:
                 standard_amount = self._parse_amount(self.amount)
             except ValueError:
                 # Keep the informational screen usable when payment settings
                 # have not been configured yet. Payment creation still fails
                 # loudly.
-                self._remember_price_preview(user_id, None)
                 return None
             if user_id in admin_ids:
-                self._remember_price_preview(user_id, standard_amount)
                 return standard_amount
             promotional_amount = self._promotional_amount()
             if promotional_amount is None:
-                self._remember_price_preview(user_id, standard_amount)
                 return standard_amount
             if await PaymentCrud(session).can_reserve_promotion(admin_ids):
-                self._remember_price_preview(user_id, promotional_amount)
                 return promotional_amount
-        self._remember_price_preview(user_id, standard_amount)
         return standard_amount
 
     async def _create_new_attempt(

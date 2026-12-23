@@ -440,27 +440,6 @@ class CoursePaymentTests(unittest.IsolatedAsyncioTestCase):
                 Decimal("100.00"),
             )
 
-    async def test_price_preview_detects_amount_change_before_payment_creation(self):
-        service = self._promotion_service()
-        self.assertEqual(
-            await service.get_current_amount(1301),
-            Decimal("50.00"),
-        )
-
-        for user_id in (1302, 1303, 1304):
-            await self._create_pending_promotion_payment(service, user_id)
-        await self._create_pending_promotion_payment(service, 1301)
-
-        async with AsyncSessionLocal() as session:
-            payment = await PaymentCrud(session).get_by_payment_id("payment-1301")
-        self.assertEqual(payment.amount, Decimal("100.00"))
-        self.assertTrue(
-            service.consume_price_change(1301, payment.amount)
-        )
-        self.assertFalse(
-            service.consume_price_change(1301, Decimal("100.00"))
-        )
-
     async def test_atomic_success_creates_first_delivery_and_preserves_existing_progress(self):
         await add_attempt()
         async with AsyncSessionLocal() as session:

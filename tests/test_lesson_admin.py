@@ -555,39 +555,6 @@ class LessonAdminTests(unittest.IsolatedAsyncioTestCase):
             await pay_one_month(callback, bot)
         self.assertIn("50.00 ₽", bot.send_message.await_args.args[1])
 
-    async def test_payment_link_notifies_when_promotion_price_changed(self):
-        callback = SimpleNamespace(
-            answer=AsyncMock(),
-            from_user=SimpleNamespace(id=810, username="student"),
-            message=SimpleNamespace(answer=AsyncMock()),
-        )
-        bot = AsyncMock()
-        with patch(
-            "tgbot.handlers.user.LessonCrud.course_ready",
-            new_callable=AsyncMock,
-            return_value=True,
-        ), patch(
-            "tgbot.handlers.user.payment_service.create_payment",
-            new_callable=AsyncMock,
-            return_value=("payment-810", "https://pay.example/810"),
-        ), patch(
-            "tgbot.handlers.user.payment_service.get_payment_amount",
-            new_callable=AsyncMock,
-            return_value=Decimal("100.00"),
-        ), patch(
-            "tgbot.handlers.user.payment_service.consume_price_change",
-            return_value=True,
-        ), patch(
-            "tgbot.handlers.user.payment_service.start_payment_monitor"
-        ):
-            await pay_one_month(callback, bot)
-
-        self.assertIn(
-            "Акционная стоимость больше недоступна",
-            bot.send_message.await_args.args[1],
-        )
-        self.assertIn("100.00 ₽", bot.send_message.await_args.args[1])
-
     async def test_all_six_lessons_publish_in_order_and_replacement_is_atomic(self):
         async with AsyncSessionLocal() as session:
             crud = LessonCrud(session)
